@@ -1,5 +1,11 @@
 # Changelog
 
+## 5.0.1-mini.6
+
+- Fix HTTP 500 when playing on a freshly formatted table cache: create `/patterns`
+  automatically if it is missing on the board, and surface cache storage errors
+  (such as post-OTA firmware probation) cleanly.
+
 ## 5.0.1-mini.5
 
 - Fix start-up after updating from 5.0.1-mini.3 (leftover link for the

@@ -11,6 +11,7 @@ import random
 import zlib
 
 import pytest
+import requests
 
 from modules.core import board_cache, board_pattern_cache as pc
 from modules.core.state import state
@@ -325,3 +326,81 @@ async def test_start_playlist_that_does_not_fit_never_runs(table):
         with pytest.raises(execution.ExecutionError, match="big"):
             await execution.start_playlist("big")
     assert ("run_command", "$Playlist/Run=big") not in table.calls
+
+
+class _ErrorResponse:
+    def __init__(self, status_code, payload):
+        self.status_code = status_code
+        self._payload = payload
+
+    def json(self):
+        return self._payload
+
+
+class FreshBoard(FakeBoard):
+    """Simulates a freshly formatted LittleFS cache with no /patterns dir yet."""
+
+    def __init__(self, **kw):
+        super().__init__(**kw)
+        self.patterns_dir_exists = False
+        self.created_dirs = []
+
+    def _get(self, path, params=None, timeout=None):
+        assert path == "/upload"
+        if params.get("action") == "createdir":
+            assert params["path"] == "/" and params["dontlist"] == "yes"
+            self.created_dirs.append(params["filename"])
+            if params["filename"] == "patterns":
+                self.patterns_dir_exists = True
+            return FakeResponse({
+                "path": "", "total": _human(self.capacity), "used": _human(self.used()),
+                "status": f"{params['filename']} created",
+            })
+        if not self.patterns_dir_exists:
+            resp = _ErrorResponse(500, {
+                "path": "patterns",
+                "total": _human(self.capacity),
+                "used": _human(self.used()),
+                "status": "Ok",
+                "error": {"code": 5, "message": "cannot list patterns: No such file or directory"},
+            })
+            raise requests.HTTPError("500 Server Error", response=resp)
+        return super()._get(path, params=params, timeout=timeout)
+
+
+def test_missing_patterns_dir_is_created_and_retried(lib):
+    board = FreshBoard()
+    mapping = pc.ensure(board, ["set/p0 (copy).thr"])
+    assert board.created_dirs == ["patterns"]
+    assert board.patterns_dir_exists
+    assert mapping["set/p0 (copy).thr"].rsplit("/", 1)[-1] in board.files
+
+
+def test_list_board_503_raises_cache_error():
+    class PendingBoard:
+        def _get(self, path, params=None, timeout=None):
+            resp = _ErrorResponse(503, {
+                "status": "No SD card",
+                "error": {"code": 6, "message": "filesystem inaccessible: ESP_ERR_INVALID_STATE"},
+            })
+            raise requests.HTTPError("503 Service Unavailable", response=resp)
+
+    with pytest.raises(pc.CacheError, match="filesystem inaccessible"):
+        pc.list_board(PendingBoard())
+
+
+def test_list_board_non_missing_500_does_not_createdir():
+    calls = []
+
+    class BrokenBoard:
+        def _get(self, path, params=None, timeout=None):
+            calls.append(params)
+            resp = _ErrorResponse(500, {
+                "status": "Ok",
+                "error": {"code": 5, "message": "cannot list patterns: I/O error"},
+            })
+            raise requests.HTTPError("500 Server Error", response=resp)
+
+    with pytest.raises(pc.CacheError, match="I/O error"):
+        pc.list_board(BrokenBoard())
+    assert len(calls) == 1

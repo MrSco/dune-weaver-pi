@@ -33,6 +33,8 @@ import time
 import zlib
 from typing import Iterable, Optional
 
+import requests
+
 from modules.core.state import state
 
 logger = logging.getLogger(__name__)
@@ -172,9 +174,62 @@ def parse_size(text) -> int:
     return int(float(m.group(1)) * _UNITS[m.group(2).upper()])
 
 
+def _error_payload(resp) -> dict:
+    if resp is None:
+        return {}
+    try:
+        data = resp.json()
+        return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+
+def _is_missing_dir_error(status_code: Optional[int], err_msg: str) -> bool:
+    if status_code not in (404, 500):
+        return False
+    low = err_msg.lower()
+    return "no such file" in low or "not found" in low or "enoent" in low
+
+
 def list_board(conn) -> tuple[dict, int, int]:
     """({name: size}, total_bytes, used_bytes) for the board's /patterns."""
-    r = conn._get("/upload", params={"path": BOARD_DIR, "list": "yes"}, timeout=15.0)
+    try:
+        r = conn._get("/upload", params={"path": BOARD_DIR, "list": "yes"}, timeout=15.0)
+    except requests.HTTPError as e:
+        resp = e.response
+        status_code = resp.status_code if resp is not None else None
+        data = _error_payload(resp)
+        err_msg = str((data.get("error") or {}).get("message") or data.get("status") or "")
+        if _is_missing_dir_error(status_code, err_msg):
+            # A freshly formatted OTA-slot LittleFS cache (first boot or right
+            # after a firmware update) has only "/" until /patterns is created;
+            # create it and re-list so the first upload can proceed.
+            logger.info(f"Pattern cache: creating missing {BOARD_DIR} directory on the board")
+            try:
+                conn._get(
+                    "/upload",
+                    params={
+                        "path": "/",
+                        "action": "createdir",
+                        "filename": BOARD_DIR.lstrip("/"),
+                        "dontlist": "yes",
+                    },
+                    timeout=15.0,
+                )
+            except requests.HTTPError as create_err:
+                logger.debug(f"Pattern cache: createdir {BOARD_DIR} returned: {create_err}")
+            try:
+                r = conn._get("/upload", params={"path": BOARD_DIR, "list": "yes"}, timeout=15.0)
+            except requests.HTTPError as retry_err:
+                retry_data = _error_payload(retry_err.response)
+                retry_msg = str(
+                    (retry_data.get("error") or {}).get("message")
+                    or retry_data.get("status")
+                    or retry_err
+                )
+                raise CacheError(f"Board pattern storage unavailable: {retry_msg}") from retry_err
+        else:
+            raise CacheError(f"Board pattern storage unavailable: {err_msg or e}") from e
     data = r.json()
     total = parse_size(data.get("total"))
     if not total:
