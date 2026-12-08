@@ -1,0 +1,42 @@
+name: Tag add-on after upstream sync
+
+# When a `sync/upstream-<sha>` pull request (opened by sync-upstream.yml) is merged
+# into mini-cache, tag the merge commit `addon-<version>` with the version from
+# dune_weaver/config.yaml, as the hand-made add-on releases were tagged.
+# Home Assistant itself picks the new version up from mini-cache.
+
+on:
+  pull_request:
+    types: [closed]
+    branches: [mini-cache]
+
+permissions:
+  contents: write
+
+jobs:
+  tag:
+    if: github.event.pull_request.merged && startsWith(github.event.pull_request.head.ref, 'sync/upstream-')
+    runs-on: ubuntu-latest
+    env:
+      SHA: ${{ github.event.pull_request.merge_commit_sha }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.merge_commit_sha }}
+          fetch-depth: 0
+
+      - name: Tag the merge
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git fetch --quiet --tags --force origin
+          VER=$(sed -n 's/^version: *"\{0,1\}\([^"]*\)"\{0,1\} *$/\1/p' dune_weaver/config.yaml)
+          [ -n "$VER" ] || { echo "::error::no version in dune_weaver/config.yaml"; exit 1; }
+          TAG="addon-$VER"
+          if git rev-parse -q --verify "refs/tags/$TAG" >/dev/null; then
+            echo "::warning::$TAG already exists; not moving it."
+            exit 0
+          fi
+          git tag -a "$TAG" "$SHA" -m "Add-on $VER"
+          git push origin "refs/tags/$TAG"
+          echo "Tagged $TAG at $SHA"
