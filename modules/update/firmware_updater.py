@@ -15,7 +15,12 @@ import requests
 
 logger = logging.getLogger(__name__)
 
-FIRMWARE_REPO = "tuanchris/dune-weaver-firmware"
+import os
+
+# DW Mini fork: upstream's releases are built for DLC32 tables and would drop
+# the Mini's unipolar motor support and pattern cache, so nothing is offered
+# unless DW_FIRMWARE_REPO names a repo publishing compatible builds.
+FIRMWARE_REPO = os.getenv("DW_FIRMWARE_REPO", "").strip()
 _CACHE_TTL = 600  # GitHub unauthenticated rate limit is 60/hr - cache lookups
 
 _cache: dict = {"at": 0.0, "release": None}
@@ -24,6 +29,8 @@ _cache: dict = {"at": 0.0, "release": None}
 def get_latest_release(force: bool = False) -> Optional[dict]:
     """Latest published firmware release, or None when unreachable / no
     firmware.bin asset. Cached for 10 minutes."""
+    if not FIRMWARE_REPO:
+        return None
     now = time.time()
     if not force and _cache["release"] and now - _cache["at"] < _CACHE_TTL:
         return _cache["release"]
@@ -53,11 +60,15 @@ def get_latest_release(force: bool = False) -> Optional[dict]:
 
 
 def parse_version(fw: Optional[str]) -> Optional[tuple]:
-    """'v0.1.10 (main-5ce4400d-dirty)' -> (0, 1, 10); None if unparseable."""
+    """'v0.1.10 (main-5ce4400d-dirty)' -> (0, 1, 10, 0); None if unparseable.
+
+    DW Mini fork: Mini releases are tagged on top of the upstream version they
+    are based on ('v0.2.6-mini.2'); the '-mini.N' number is a fourth component
+    so they order after their base and after each other."""
     if not fw:
         return None
-    m = re.search(r"v?(\d+)\.(\d+)\.(\d+)", fw)
-    return tuple(int(g) for g in m.groups()) if m else None
+    m = re.search(r"v?(\d+)\.(\d+)\.(\d+)(?:-mini\.(\d+))?", fw)
+    return tuple(int(g or 0) for g in m.groups()) if m else None
 
 
 def is_newer(latest_tag: str, current_fw: Optional[str]) -> bool:

@@ -1,0 +1,178 @@
+name: Sync upstream
+
+# Weekly (and on demand): keep this fork in step with tuanchris/dune-weaver-pi.
+#
+#   1. Fast-forward the fork's `main` to upstream `main` (it carries no fork commits).
+#   2. If upstream `main` has commits that `mini-cache` lacks, merge them into a
+#      `sync/upstream-<sha>` branch, bump the Home Assistant add-on version
+#      (dune_weaver/config.yaml, `<VERSION>-mini.N`) with a CHANGELOG entry, and
+#      open a pull request into `mini-cache`. The tests run on the branch.
+#      If the merge conflicts, open an issue listing the conflicting files instead.
+#
+# Merging the PR (use "Create a merge commit", not squash) is the release: Home
+# Assistant offers the new add-on version from mini-cache, and sync-release.yml
+# tags the merge `addon-<version>`.
+#
+# Token: the built-in GITHUB_TOKEN cannot push commits that change files under
+# .github/workflows/. Add a fine-grained personal access token for this repo as
+# the secret SYNC_TOKEN (Contents, Pull requests and Workflows: read and write)
+# and those syncs go through too; without it, such a sync opens an issue asking
+# for a manual merge.
+
+on:
+  schedule:
+    - cron: "23 9 * * 1" # Mondays 09:23 UTC
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  pull-requests: write
+  issues: write
+  actions: write
+
+concurrency:
+  group: sync-upstream
+  cancel-in-progress: false
+
+env:
+  UPSTREAM: tuanchris/dune-weaver-pi
+  BASE: mini-cache
+  ADDON_CONFIG: dune_weaver/config.yaml
+  CHANGELOG: dune_weaver/CHANGELOG.md
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ secrets.SYNC_TOKEN || github.token }}
+      HAVE_PAT: ${{ secrets.SYNC_TOKEN != '' }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.BASE }}
+          fetch-depth: 0
+          token: ${{ secrets.SYNC_TOKEN || github.token }}
+
+      - name: Fetch upstream
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git remote add upstream "https://github.com/$UPSTREAM.git"
+          git fetch --quiet --tags upstream
+
+      - name: Fast-forward fork main to upstream main
+        run: |
+          if git push origin "refs/remotes/upstream/main:refs/heads/main" 2>push.err; then
+            echo "main: up to date with upstream"
+          else
+            cat push.err
+            echo "::warning::Could not fast-forward main to upstream/main (see log above)."
+          fi
+
+      - name: Check for upstream changes
+        id: pick
+        run: |
+          UP=$(git rev-parse upstream/main)
+          SHORT=$(git rev-parse --short=8 "$UP")
+          echo "up=$UP" >> "$GITHUB_OUTPUT"
+          echo "short=$SHORT" >> "$GITHUB_OUTPUT"
+          echo "branch=sync/upstream-$SHORT" >> "$GITHUB_OUTPUT"
+          if git merge-base --is-ancestor "$UP" HEAD; then
+            echo "$BASE already contains upstream main ($SHORT); nothing to do."
+            echo "todo=no" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          OPEN=$(gh pr list --state open --base "$BASE" --json number,headRefName \
+                   -q '[.[] | select(.headRefName | startswith("sync/upstream-"))][0].number')
+          if [ -n "$OPEN" ]; then
+            echo "Sync PR #$OPEN is still open; merge or close it first."
+            echo "todo=no" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          echo "todo=yes" >> "$GITHUB_OUTPUT"
+
+      - name: Merge, bump the add-on version, push and open a pull request
+        if: steps.pick.outputs.todo == 'yes'
+        env:
+          UP: ${{ steps.pick.outputs.up }}
+          SHORT: ${{ steps.pick.outputs.short }}
+          BR: ${{ steps.pick.outputs.branch }}
+        run: |
+          RUN_URL="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+
+          # Report a sync that needs a human, once per upstream commit.
+          needs_manual() {
+            TITLE="Upstream main ($SHORT) needs a manual merge into $BASE"
+            if [ -z "$(gh issue list --state open --search "\"$TITLE\" in:title" --json number -q '.[0].number')" ]; then
+              printf '%s\n\n%s\n\nRun: %s\n' "$1" "$2" "$RUN_URL" > issue.md
+              gh issue create --title "$TITLE" --body-file issue.md
+            fi
+            echo "::warning::$TITLE"
+          }
+
+          CHANGES=$(git log --no-merges --format='%s' "HEAD..$UP")
+          COUNT=$(printf '%s\n' "$CHANGES" | grep -c . || true)
+
+          git checkout -q -B "$BR"
+          if ! git merge --no-ff --no-edit -m "Merge upstream main ($SHORT) into $BASE" "$UP" >merge.log 2>&1; then
+            cat merge.log
+            FILES=$(git diff --name-only --diff-filter=U | sed 's/^/- `/; s/$/`/')
+            git merge --abort
+            needs_manual "Merging upstream \`main\` ($SHORT) into \`$BASE\` conflicts in:" "$FILES"
+            exit 0
+          fi
+
+          # Next add-on version: <upstream VERSION>-mini.N, N counting up per upstream version.
+          BASEVER=$(tr -d '[:space:]' < VERSION)
+          CUR=$(sed -n 's/^version: *"\{0,1\}\([^"]*\)"\{0,1\} *$/\1/p' "$ADDON_CONFIG")
+          case "$CUR" in
+            "$BASEVER-mini."*) N=$(( ${CUR##*-mini.} + 1 )) ;;
+            *) N=1 ;;
+          esac
+          NEW="$BASEVER-mini.$N"
+          sed -i "s/^version: .*/version: \"$NEW\"/" "$ADDON_CONFIG"
+
+          {
+            echo "## $NEW"
+            echo
+            echo "- Sync with upstream Dune Weaver ($COUNT change$([ "$COUNT" = 1 ] || echo s)):"
+            printf '%s\n' "$CHANGES" | sed 's/^/  - /'
+            echo
+          } > entry.md
+          # Insert the entry above the newest existing "## " section.
+          awk 'FNR==NR { entry = entry $0 "\n"; next }
+               !done && /^## / { printf "%s", entry; done = 1 }
+               { print }
+               END { if (!done) printf "\n%s", entry }' entry.md "$CHANGELOG" > changelog.new
+          mv changelog.new "$CHANGELOG"
+          rm -f entry.md merge.log
+
+          git add "$ADDON_CONFIG" "$CHANGELOG"
+          git commit -q -m "Bump add-on to $NEW (upstream sync $SHORT)"
+
+          if ! git push --force origin "HEAD:refs/heads/$BR" 2>push.err; then
+            cat push.err
+            if grep -qi "workflow" push.err && [ "$HAVE_PAT" != "true" ]; then
+              needs_manual "Upstream \`main\` ($SHORT) changes files under \`.github/workflows/\`, which the built-in Actions token cannot push." \
+                "Merge it by hand, or add a \`SYNC_TOKEN\` secret (see the header of \`.github/workflows/sync-upstream.yml\`) and re-run this workflow."
+              exit 0
+            fi
+            exit 1
+          fi
+
+          {
+            echo "Merges upstream [\`main\`](https://github.com/$UPSTREAM/commits/main) ($SHORT) into \`$BASE\` and bumps the Home Assistant add-on to **$NEW** (was $CUR). The merge was clean."
+            echo
+            echo "Upstream changes:"
+            echo
+            printf '%s\n' "$CHANGES" | head -60 | sed 's/^/- /'
+            echo
+            echo "The tests run on this branch; wait for them to pass before merging."
+            echo
+            echo "**Merging releases it:** Home Assistant offers $NEW as an add-on update, and \`sync-release.yml\` tags the merge \`addon-$NEW\`."
+            echo "Use \"Create a merge commit\" (not squash or rebase): the next sync checks by commit history whether upstream is already merged."
+          } > pr.md
+          gh pr create --base "$BASE" --head "$BR" --title "Sync upstream main ($SHORT), add-on $NEW" --body-file pr.md
+
+          # Pushes made with GITHUB_TOKEN start no workflows, so start the tests on the branch.
+          GH_TOKEN="${{ github.token }}" gh workflow run test.yml --ref "$BR"

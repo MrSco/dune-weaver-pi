@@ -28,10 +28,14 @@ const queryClient = new QueryClient({
 const useHashRouter =
   isDirectBoardMode() || (typeof window !== 'undefined' && window.location.protocol === 'file:')
 const Router = useHashRouter ? HashRouter : BrowserRouter
+// Home Assistant ingress serves the app under a sub-path (see index.html).
+const routerBasename = useHashRouter
+  ? undefined
+  : (window as { __DW_BASE__?: string }).__DW_BASE__ || undefined
 
 createRoot(document.getElementById('root')!).render(
   <StrictMode>
-    <Router>
+    <Router basename={routerBasename}>
       <QueryClientProvider client={queryClient}>
         <App />
       </QueryClientProvider>
