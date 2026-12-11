@@ -26,12 +26,20 @@ That link never changes: it always serves the newest release.
 - **Home Screen icon:** opens straight into the app. At most every 12 hours it checks
   GitHub for an update and asks before installing it (Update now · Later · Skip this version).
 - **Run it inside Scriptable:** a menu with **Open**, **Check for updates**, **Download all
-  patterns**, **Change table address**, **Add to Home Screen**.
+  patterns**, **Pattern libraries**, **Change table address**, **Add to Home Screen**.
 - **Patterns:** the library is the `patterns/` folder of the release on GitHub. Each pattern
   downloads the first time it's previewed or played and is kept in iCloud Drive › Scriptable ›
   DuneWeaver › patterns. **Download all patterns** gets the whole library for offline use. Your
   own `.thr` files go in the same folder (or use the app's upload button). An update replaces
   library patterns that changed and never touches your own.
+- **More patterns:** **Pattern libraries** adds any GitHub repository of `.thr` files on top of
+  the built-in ones. One tap adds the community library
+  [tsudonymn/sand-patterns](https://github.com/tsudonymn/sand-patterns) (782 patterns, about
+  280 MB if you download them all); **Add a GitHub library…** takes `owner/repo` or a github.com
+  link to a folder. Its patterns show up in their own category, download when opened or played,
+  and stay through app updates. **Check … for new patterns** picks up additions; **Remove**
+  deletes its downloads and keeps your own files. Most community patterns are over 90 KB, so on
+  tables without an SD card play them from the app (it simplifies them to fit); Siri refuses them.
 - **Tables with an SD card** use the card's library instead; nothing is downloaded to the phone.
 - **Widget:** add a Scriptable widget, long-press › Edit Widget › Script: **Dune Weaver**. If it
   says *Offline* while the app works, change the address to the table's IP.
@@ -89,7 +97,8 @@ runs in.
 - **SD-less play:** stop and wait for Idle, upload the pattern to the board's one LittleFS slot
   (`POST /files` as `/current.thr`), then `$LocalFS/Run=current.thr`.
 - **Files** in iCloud Drive › Scriptable › DuneWeaver: `config.json`, `ui/index.html`,
-  `catalog.json`, `patterns-index.json` (which library patterns are downloaded, by sha),
+  `catalog.json`, `libraries.json` (added GitHub libraries, pinned to a commit, listed through
+  the GitHub API), `patterns-index.json` (which library patterns are downloaded, by sha),
   `patterns/`.
 - **Self-update:** downloads the new UI and script first, then writes them (a failed download
   changes nothing), replaces its own file (`module.filename`), and restarts.

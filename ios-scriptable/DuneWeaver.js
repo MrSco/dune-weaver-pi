@@ -47,6 +47,9 @@ const APP_DIR_NAME = 'DuneWeaver'
 const CONFIG_FILE = 'config.json'
 const CATALOG_FILE = 'catalog.json'
 const PATTERN_INDEX_FILE = 'patterns-index.json'
+const LIBRARIES_FILE = 'libraries.json'
+/** Community library offered in the menu (782 patterns, previews generated on the phone). */
+const DEFAULT_EXTRA_LIBRARY = { repo: 'tsudonymn/sand-patterns', ref: '', dir: 'patterns' }
 const UI_DIR_NAME = 'ui'
 const PATTERNS_DIR_NAME = 'patterns'
 const LITTLEFS_MAX_BYTES = 90 * 1024
@@ -128,6 +131,82 @@ function mergePatternLists(localEntries, catalogFiles) {
     })
   }
   return Array.from(byPath.values()).sort((x, y) => x.path.localeCompare(y.path))
+}
+
+/**
+ * A GitHub pattern library the person typed: "owner/repo", or a github.com
+ * link, optionally to a branch and folder (".../tree/main/patterns").
+ * Returns { repo, ref, dir } or null.
+ */
+function parseLibrarySpec(input) {
+  const s = String(input || '')
+    .trim()
+    .replace(/\.git$/i, '')
+    .replace(/\/+$/, '')
+  const url = /^(?:https?:\/\/)?(?:www\.)?github\.com\/([\w.-]+)\/([\w.-]+)(?:\/tree\/([^/\s]+)(?:\/(\S+))?)?$/i.exec(s)
+  if (url) {
+    const repo = `${url[1]}/${url[2].replace(/\.git$/i, '')}`
+    return { repo, ref: url[3] ? decodeURIComponent(url[3]) : '', dir: url[4] ? decodeURIComponent(url[4]) : '' }
+  }
+  if (/^[\w.-]+\/[\w.-]+$/.test(s)) return { repo: s, ref: '', dir: '' }
+  return null
+}
+
+/** Deepest folder shared by every path ("" when they differ at the top). */
+function commonDir(paths) {
+  if (!paths.length) return ''
+  let common = paths[0].split('/').slice(0, -1)
+  for (const p of paths) {
+    const parts = p.split('/').slice(0, -1)
+    let i = 0
+    while (i < common.length && i < parts.length && common[i] === parts[i]) i++
+    common = common.slice(0, i)
+  }
+  return common.join('/')
+}
+
+/**
+ * Turn a GitHub tree listing into a library catalog. Its patterns live on the
+ * phone under patterns/<folder>/ and download from the pinned commit.
+ * Returns { repo, ref, dir, folder, commit, baseUrl, files: [{ path, rel, size, sha }] }.
+ */
+function buildLibraryCatalog(spec, commitSha, tree) {
+  const blobs = (tree || []).filter(
+    (e) =>
+      e &&
+      e.type === 'blob' &&
+      PATTERN_EXT_RE.test(e.path) &&
+      !String(e.path)
+        .split('/')
+        .some((part) => part.startsWith('.'))
+  )
+  let dir = String(spec.dir || '').replace(/^\/+|\/+$/g, '')
+  const picked = dir ? blobs.filter((e) => e.path.startsWith(`${dir}/`)) : blobs
+  if (!dir) dir = commonDir(picked.map((e) => e.path))
+  const folder = spec.folder || spec.repo.split('/')[1]
+  const files = picked
+    .map((e) => {
+      const rel = dir ? e.path.slice(dir.length + 1) : e.path
+      return { path: `${folder}/${rel}`, rel, size: e.size || 0, sha: e.sha || '' }
+    })
+    .sort((a, b) => a.path.localeCompare(b.path))
+  const dirUrl = dir ? `/${dir.split('/').map(encodeURIComponent).join('/')}` : ''
+  return {
+    repo: spec.repo,
+    ref: spec.ref || '',
+    dir,
+    folder,
+    commit: commitSha,
+    baseUrl: `https://raw.githubusercontent.com/${spec.repo}/${commitSha}${dirUrl}`,
+    files,
+  }
+}
+
+/** Folder name for a new library that doesn't clash with ones already added. */
+function libraryFolderFor(repo, existing) {
+  const [owner, name] = repo.split('/')
+  const taken = new Set((existing || []).filter((l) => l.repo !== repo).map((l) => l.folder))
+  return taken.has(name) ? `${owner}-${name}` : name
 }
 
 /**
@@ -333,7 +412,12 @@ function resolvePatternQuery(query, entries) {
   if (byPath) return byPath
   const byName = entries.filter((e) => e.name.toLowerCase() === qNoExt)
   if (byName.length >= 1) return byName[0]
-  const partial = entries.filter((e) => e.name.toLowerCase().includes(qNoExt))
+  // Spoken names have spaces where files have "-" or "_" ("angry cat" = angry-cat.thr).
+  const key = (str) => str.toLowerCase().replace(/[-_\s]+/g, ' ').trim()
+  const qKey = key(qNoExt)
+  const byKey = entries.filter((e) => key(e.name) === qKey)
+  if (byKey.length >= 1) return byKey[0]
+  const partial = entries.filter((e) => key(e.name).includes(qKey))
   return partial.length === 1 ? partial[0] : null
 }
 
@@ -728,6 +812,24 @@ async function runInScriptable() {
   /** The installed release's pattern catalog: { baseUrl, files: [{ path, size, sha }] }. */
   const loadCatalog = () => readJsonFile(CATALOG_FILE, { baseUrl: '', files: [] })
   const loadPatternIndex = () => readJsonFile(PATTERN_INDEX_FILE, {})
+  /** Extra GitHub libraries the person added (see buildLibraryCatalog). */
+  const loadLibraries = () => {
+    const libs = readJsonFile(LIBRARIES_FILE, [])
+    return Array.isArray(libs) ? libs : []
+  }
+  const libraryFiles = (libs) => (libs || loadLibraries()).flatMap((l) => l.files || [])
+
+  /** Every downloadable pattern: the release's, then each added library's. */
+  function catalogEntries() {
+    const release = loadCatalog()
+    const entries = (release.files || []).map((f) => ({ ...f, url: rawPatternUrl(release.baseUrl, f.path) }))
+    for (const lib of loadLibraries()) {
+      for (const f of lib.files || []) {
+        entries.push({ path: f.path, size: f.size, sha: f.sha, url: rawPatternUrl(lib.baseUrl, f.rel) })
+      }
+    }
+    return entries
+  }
 
   /** Every pattern file on the phone (yours and downloaded ones). */
   async function listPatternFiles(dirPath, prefix) {
@@ -756,7 +858,7 @@ async function runInScriptable() {
 
   /** The library the UI and Siri see: phone files + not-yet-downloaded catalog patterns. */
   async function listLocalPatterns() {
-    return mergePatternLists(await listPatternFiles(), loadCatalog().files)
+    return mergePatternLists(await listPatternFiles(), catalogEntries())
   }
 
   function localPatternPath(relPath) {
@@ -767,9 +869,9 @@ async function runInScriptable() {
     return fm.joinPath(patternsDir, clean)
   }
 
-  /** Download one catalog pattern from GitHub into patterns/ and record its version. */
-  async function downloadCatalogPattern(catalog, file) {
-    const r = new Request(rawPatternUrl(catalog.baseUrl, file.path))
+  /** Download one catalog pattern (see catalogEntries) into patterns/ and record its version. */
+  async function downloadCatalogPattern(file) {
+    const r = new Request(file.url)
     r.timeoutInterval = 60
     const content = await r.loadString()
     const status = (r.response && r.response.statusCode) || 0
@@ -791,10 +893,9 @@ async function runInScriptable() {
       return fm.readString(fullPath)
     }
     const clean = String(relPath).replace(/^\/+/, '')
-    const catalog = loadCatalog()
-    const file = catalog.files.find((f) => f.path === clean)
+    const file = catalogEntries().find((f) => f.path === clean)
     if (!file) throw new Error(`Pattern not found: ${relPath}`)
-    return downloadCatalogPattern(catalog, file)
+    return downloadCatalogPattern(file)
   }
 
   async function writeLocalPattern(relPath, content) {
@@ -958,6 +1059,24 @@ async function runInScriptable() {
    * they re-download), and this script when the release is newer. Everything is
    * downloaded before anything is written, so a failed download changes nothing.
    */
+  /**
+   * Delete downloaded patterns that changed upstream or left every catalog
+   * (they re-download when next opened). Your own files are never indexed.
+   */
+  function syncDownloadedPatterns(allFiles) {
+    const plan = planPatternSync(loadPatternIndex(), allFiles)
+    for (const path of plan.remove) {
+      try {
+        const full = localPatternPath(path)
+        if (fm.fileExists(full)) fm.remove(full)
+      } catch {
+        // ignore a bad path in an old index
+      }
+    }
+    writeJsonFile(PATTERN_INDEX_FILE, plan.keep)
+    return plan.remove.length
+  }
+
   async function installRelease(m) {
     const uiHtml = await downloadText(m.ui.url, m.ui.size)
     let newScript = null
@@ -969,23 +1088,15 @@ async function runInScriptable() {
     }
 
     fm.writeString(indexHtmlPath, uiHtml)
-    const plan = planPatternSync(loadPatternIndex(), m.patterns.files)
-    for (const path of plan.remove) {
-      try {
-        const full = localPatternPath(path)
-        if (fm.fileExists(full)) fm.remove(full)
-      } catch {
-        // ignore a bad path in an old index
-      }
-    }
-    writeJsonFile(PATTERN_INDEX_FILE, plan.keep)
+    // Added libraries' downloads stay; only release patterns are re-synced.
+    const removed = syncDownloadedPatterns([...m.patterns.files, ...libraryFiles()])
     writeJsonFile(CATALOG_FILE, m.patterns)
     if (newScript) scriptFileManager().writeString(module.filename, newScript)
 
     cfg = { ...loadConfig(), installedVersion: m.version, lastUpdateCheck: Date.now() }
     delete cfg.skippedVersion
     saveConfig(cfg)
-    return { scriptUpdated: Boolean(newScript), refreshedPatterns: plan.remove.length }
+    return { scriptUpdated: Boolean(newScript), refreshedPatterns: removed }
   }
 
   async function installWithRetry() {
@@ -1109,12 +1220,12 @@ async function runInScriptable() {
   }
 
   async function downloadAllPatterns() {
-    const catalog = loadCatalog()
-    const missing = catalog.files.filter((f) => !fm.fileExists(localPatternPath(f.path)))
+    const entries = catalogEntries()
+    const missing = entries.filter((f) => !fm.fileExists(localPatternPath(f.path)))
     const info = new Alert()
     if (!missing.length) {
       info.title = 'All patterns are on this iPhone'
-      info.message = `${catalog.files.length} patterns from the library are downloaded.`
+      info.message = `${entries.length} patterns from the library are downloaded.`
       info.addCancelAction('OK')
       await info.presentAlert()
       return
@@ -1130,7 +1241,7 @@ async function runInScriptable() {
     let failed = 0
     for (let i = 0; i < missing.length; i++) {
       try {
-        await downloadCatalogPattern(catalog, missing[i])
+        await downloadCatalogPattern(missing[i])
       } catch {
         failed++
       }
@@ -1143,6 +1254,147 @@ async function runInScriptable() {
       1
     )
     await progress.closed
+  }
+
+  async function githubApi(path) {
+    const r = new Request(`https://api.github.com/${path}`)
+    r.headers = { Accept: 'application/vnd.github+json', 'User-Agent': 'DuneWeaver-Scriptable' }
+    r.timeoutInterval = 60
+    const text = await r.loadString()
+    const status = (r.response && r.response.statusCode) || 0
+    if (status === 403 || status === 429) {
+      throw new Error('GitHub is limiting requests from this network right now. Try again in an hour.')
+    }
+    if (status === 404 || status === 422) throw new Error("GitHub couldn't find that repository, branch or folder.")
+    if (status !== 200) throw new Error(`GitHub request failed (HTTP ${status}).`)
+    return JSON.parse(text)
+  }
+
+  /** List a library's patterns at the branch's current commit. */
+  async function fetchLibrary(spec) {
+    const ref = spec.ref || 'HEAD'
+    const commit = await githubApi(`repos/${spec.repo}/commits/${ref.split('/').map(encodeURIComponent).join('/')}`)
+    const tree = await githubApi(`repos/${spec.repo}/git/trees/${commit.sha}?recursive=1`)
+    const lib = buildLibraryCatalog(spec, commit.sha, tree.tree)
+    if (!lib.files.length) throw new Error(`No patterns (.thr files) found in ${spec.repo}.`)
+    return lib
+  }
+
+  /** Add or replace a library; drops downloads that changed upstream. Returns { added, changed }. */
+  function saveLibrary(lib) {
+    const libs = loadLibraries()
+    const old = libs.find((l) => l.repo === lib.repo)
+    const before = new Map(((old && old.files) || []).map((f) => [f.path, f.sha]))
+    const next = libs.filter((l) => l.repo !== lib.repo).concat([lib])
+    writeJsonFile(LIBRARIES_FILE, next)
+    syncDownloadedPatterns([...(loadCatalog().files || []), ...libraryFiles(next)])
+    let added = 0
+    let changed = 0
+    for (const f of lib.files) {
+      if (!before.has(f.path)) added++
+      else if (before.get(f.path) !== f.sha) changed++
+    }
+    return { added, changed }
+  }
+
+  function removeLibrary(repo) {
+    const lib = loadLibraries().find((l) => l.repo === repo)
+    const next = loadLibraries().filter((l) => l.repo !== repo)
+    writeJsonFile(LIBRARIES_FILE, next)
+    syncDownloadedPatterns([...(loadCatalog().files || []), ...libraryFiles(next)])
+    // Remove the folder too if nothing of yours is left in it.
+    const hasFiles = (dir) =>
+      fm.listContents(dir).some((item) => {
+        const full = fm.joinPath(dir, item)
+        return fm.isDirectory(full) ? hasFiles(full) : !item.startsWith('.')
+      })
+    try {
+      const dir = lib && localPatternPath(lib.folder)
+      if (dir && fm.fileExists(dir) && !hasFiles(dir)) fm.remove(dir)
+    } catch {
+      // leave the folder
+    }
+  }
+
+  async function addLibrary(spec) {
+    const progress = await showProgress('Pattern library')
+    try {
+      await progress.update(`Reading ${spec.repo} on GitHub…`, 0.3)
+      const existing = loadLibraries()
+      const known = existing.find((l) => l.repo.toLowerCase() === spec.repo.toLowerCase())
+      const lib = await fetchLibrary({
+        ...spec,
+        repo: known ? known.repo : spec.repo,
+        folder: known ? known.folder : libraryFolderFor(spec.repo, existing),
+      })
+      const { added, changed } = saveLibrary(lib)
+      await progress.update(
+        known
+          ? `${lib.repo}: ${added} new and ${changed} changed patterns. You can close this.`
+          : `Added ${lib.files.length} patterns from ${lib.repo}. They're in the "${lib.folder}" category and download when you open or play them. You can close this.`,
+        1
+      )
+    } catch (err) {
+      await progress.update(`Couldn't add ${spec.repo}: ${(err && err.message) || err}`, 1)
+    }
+    await progress.closed
+  }
+
+  async function manageLibraries() {
+    for (;;) {
+      const libs = loadLibraries()
+      const a = new Alert()
+      a.title = 'Pattern libraries'
+      a.message = libs.length
+        ? `${libs.map((l) => `${l.repo}: ${l.files.length} patterns`).join('\n')}\n\nThese download when you open or play them.`
+        : 'Add patterns from GitHub on top of the built-in ones. They download when you open or play them.'
+      const actions = []
+      const hasDefault = libs.some((l) => l.repo.toLowerCase() === DEFAULT_EXTRA_LIBRARY.repo.toLowerCase())
+      if (!hasDefault) {
+        a.addAction(`Add ${DEFAULT_EXTRA_LIBRARY.repo} (community patterns)`)
+        actions.push(() => addLibrary(DEFAULT_EXTRA_LIBRARY))
+      }
+      a.addAction('Add a GitHub library…')
+      actions.push(async () => {
+        const ask = new Alert()
+        ask.title = 'Add a GitHub library'
+        ask.message = 'A repository with .thr files, e.g. owner/repo or a github.com link to a folder.'
+        ask.addTextField('owner/repo or GitHub link', '')
+        ask.addAction('Add')
+        ask.addCancelAction('Cancel')
+        if ((await ask.presentAlert()) === -1) return
+        const spec = parseLibrarySpec(ask.textFieldValue(0))
+        if (!spec) {
+          const bad = new Alert()
+          bad.title = "That isn't a GitHub repository"
+          bad.message = 'Use owner/repo, like tsudonymn/sand-patterns, or paste its github.com link.'
+          bad.addCancelAction('OK')
+          await bad.presentAlert()
+          return
+        }
+        await addLibrary(spec)
+      })
+      for (const lib of libs) {
+        a.addAction(`Check ${lib.repo} for new patterns`)
+        actions.push(() => addLibrary({ repo: lib.repo, ref: lib.ref, dir: lib.dir }))
+      }
+      for (const lib of libs) {
+        a.addDestructiveAction(`Remove ${lib.repo}`)
+        actions.push(async () => {
+          const c = new Alert()
+          c.title = `Remove ${lib.repo}?`
+          c.message = 'Its patterns leave the list, and ones downloaded to this iPhone are deleted. Patterns you added yourself are kept.'
+          c.addDestructiveAction('Remove')
+          c.addCancelAction('Cancel')
+          if ((await c.presentAlert()) === -1) return
+          removeLibrary(lib.repo)
+        })
+      }
+      a.addCancelAction('Done')
+      const choice = await a.presentSheet()
+      if (choice === -1 || !actions[choice]) return
+      await actions[choice]()
+    }
   }
 
   /** Scriptable's own "Add to Home Screen" lives in the script's settings. */
@@ -1193,16 +1445,17 @@ async function runInScriptable() {
   /** Menu shown when the script is run inside Scriptable (not from the Home Screen). */
   async function showMenu() {
     for (;;) {
-      const catalog = loadCatalog()
-      const onPhone = catalog.files.filter((f) => fm.fileExists(localPatternPath(f.path))).length
+      const entries = catalogEntries()
+      const onPhone = entries.filter((f) => fm.fileExists(localPatternPath(f.path))).length
       const a = new Alert()
       a.title = 'Dune Weaver'
       a.message =
         `Version ${cfg.installedVersion || APP_VERSION} · ${cfg.hostname || cfg.boardUrl}\n` +
-        `${onPhone} of ${catalog.files.length} library patterns on this iPhone`
+        `${onPhone} of ${entries.length} library patterns on this iPhone`
       a.addAction('Open Dune Weaver')
       a.addAction('Check for updates')
       a.addAction('Download all patterns')
+      a.addAction('Pattern libraries')
       a.addAction('Change table address')
       a.addAction('Add to Home Screen')
       a.addCancelAction('Close')
@@ -1213,9 +1466,11 @@ async function runInScriptable() {
       } else if (choice === 2) {
         await downloadAllPatterns()
       } else if (choice === 3) {
+        await manageLibraries()
+      } else if (choice === 4) {
         const updated = await setupBoard(cfg.boardUrl)
         if (updated) cfg = updated
-      } else if (choice === 4) {
+      } else if (choice === 5) {
         if (await offerHomeScreen()) return 'exit'
       } else {
         return 'exit'
@@ -1500,6 +1755,10 @@ const DUNE_WEAVER_EXPORTS = {
   patternCategory,
   mergePatternLists,
   planPatternSync,
+  parseLibrarySpec,
+  buildLibraryCatalog,
+  libraryFolderFor,
+  DEFAULT_EXTRA_LIBRARY,
   LITTLEFS_MAX_BYTES,
   LITTLEFS_SLOT,
   BRIDGE_WAIT_JS,

@@ -31,6 +31,21 @@ interface LauncherExports {
     etaLabel: string
   }
   parseShortcutAction(input: unknown): Record<string, unknown>
+  rawPatternUrl(baseUrl: string, relPath: string): string
+  parseLibrarySpec(input: unknown): { repo: string; ref: string; dir: string } | null
+  buildLibraryCatalog(
+    spec: { repo: string; ref?: string; dir?: string; folder?: string },
+    commitSha: string,
+    tree: Array<Record<string, unknown>>
+  ): {
+    repo: string
+    dir: string
+    folder: string
+    baseUrl: string
+    files: Array<{ path: string; rel: string; size: number; sha: string }>
+  }
+  libraryFolderFor(repo: string, existing: Array<{ repo: string; folder: string }>): string
+  DEFAULT_EXTRA_LIBRARY: { repo: string }
   resolvePatternQuery(q: string, entries: Array<{ path: string; name: string }>): { path: string } | null
   executeShortcutAction(input: unknown, deps: Record<string, unknown>): Promise<string>
   buildWebViewBridgeShim(boardUrl: string, idleReleaseMs?: number): string
@@ -154,6 +169,49 @@ describe('pure helpers', () => {
     expect(L.buildWidgetViewModel(null, 'Table').stateLabel).toBe('Offline')
   })
 
+  it('parses GitHub library input', () => {
+    expect(L.parseLibrarySpec(' tsudonymn/sand-patterns ')).toEqual({ repo: 'tsudonymn/sand-patterns', ref: '', dir: '' })
+    expect(L.parseLibrarySpec('https://github.com/tsudonymn/sand-patterns.git')).toMatchObject({
+      repo: 'tsudonymn/sand-patterns',
+    })
+    expect(L.parseLibrarySpec('github.com/o/r/tree/dev/sets/My%20Set/')).toEqual({ repo: 'o/r', ref: 'dev', dir: 'sets/My Set' })
+    expect(L.parseLibrarySpec('not a repo')).toBeNull()
+    expect(L.parseLibrarySpec('https://gitlab.com/o/r')).toBeNull()
+    expect(L.DEFAULT_EXTRA_LIBRARY.repo).toBe('tsudonymn/sand-patterns')
+  })
+
+  it('builds a library catalog from a GitHub tree, pinned to the commit', () => {
+    const tree = [
+      { type: 'tree', path: 'patterns' },
+      { type: 'blob', path: 'README.md', size: 10, sha: 'r' },
+      { type: 'blob', path: 'patterns/angry cat.thr', size: 120, sha: 'a' },
+      { type: 'blob', path: 'patterns/angry cat.svg', size: 9, sha: 's' },
+      { type: 'blob', path: 'patterns/sub/b.thr', size: 50, sha: 'b' },
+      { type: 'blob', path: 'patterns/.hidden/c.thr', size: 5, sha: 'c' },
+    ]
+    const lib = L.buildLibraryCatalog({ repo: 'tsudonymn/sand-patterns' }, 'abc123', tree)
+    expect(lib.dir).toBe('patterns') // detected: the folder all patterns share
+    expect(lib.folder).toBe('sand-patterns')
+    expect(lib.baseUrl).toBe('https://raw.githubusercontent.com/tsudonymn/sand-patterns/abc123/patterns')
+    expect(lib.files).toEqual([
+      { path: 'sand-patterns/angry cat.thr', rel: 'angry cat.thr', size: 120, sha: 'a' },
+      { path: 'sand-patterns/sub/b.thr', rel: 'sub/b.thr', size: 50, sha: 'b' },
+    ])
+    expect(L.rawPatternUrl(lib.baseUrl, lib.files[0].rel)).toBe(
+      'https://raw.githubusercontent.com/tsudonymn/sand-patterns/abc123/patterns/angry%20cat.thr'
+    )
+    // An explicit folder limits the library to it
+    const sub = L.buildLibraryCatalog({ repo: 'o/r', dir: 'patterns/sub', folder: 'x' }, 'c1', tree)
+    expect(sub.files.map((f) => f.path)).toEqual(['x/b.thr'])
+    // Same repo name from another owner gets its own folder
+    expect(L.libraryFolderFor('other/sand-patterns', [{ repo: 'tsudonymn/sand-patterns', folder: 'sand-patterns' }])).toBe(
+      'other-sand-patterns'
+    )
+    expect(L.libraryFolderFor('tsudonymn/sand-patterns', [{ repo: 'tsudonymn/sand-patterns', folder: 'sand-patterns' }])).toBe(
+      'sand-patterns'
+    )
+  })
+
   it('names SD-less slot plays after the pattern copied there', () => {
     expect(L.resolveSlotFile('/localfs/current.thr', 'custom/wave.thr')).toBe('custom/wave.thr')
     expect(L.resolveSlotFile('current.thr', null)).toBe('current.thr')
@@ -192,6 +250,13 @@ describe('pure helpers', () => {
     expect(L.resolvePatternQuery('galaxy', entries)?.path).toBe('spirals/Spiral Galaxy.thr')
     expect(L.resolvePatternQuery('sta', entries)).toBeNull() // ambiguous
     expect(L.resolvePatternQuery('moon', entries)).toBeNull()
+    const community = [
+      { path: 'sand-patterns/angry-cat.thr', name: 'angry-cat' },
+      { path: 'sand-patterns/angry_badger.thr', name: 'angry_badger' },
+    ]
+    expect(L.resolvePatternQuery('Angry Cat', community)?.path).toBe('sand-patterns/angry-cat.thr')
+    expect(L.resolvePatternQuery('angry badger', community)?.path).toBe('sand-patterns/angry_badger.thr')
+    expect(L.resolvePatternQuery('angry', community)).toBeNull() // ambiguous
   })
 })
 
