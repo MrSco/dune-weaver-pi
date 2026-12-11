@@ -32,6 +32,7 @@ interface LauncherExports {
   }
   parseShortcutAction(input: unknown): Record<string, unknown>
   rawPatternUrl(baseUrl: string, relPath: string): string
+  homeScreenRunUrl(scriptName: string): string
   parseLibrarySpec(input: unknown): { repo: string; ref: string; dir: string } | null
   buildLibraryCatalog(
     spec: { repo: string; ref?: string; dir?: string; folder?: string },
@@ -168,6 +169,10 @@ describe('pure helpers', () => {
     })
     expect(L.buildWidgetViewModel({ state: 'Hold:0', progress: 0.5, elapsed: 600 }).etaLabel).toBe('')
     expect(L.buildWidgetViewModel(null, 'Table').stateLabel).toBe('Offline')
+  })
+
+  it('builds the Home Screen link that opens straight into the app', () => {
+    expect(L.homeScreenRunUrl('Dune Weaver')).toBe('scriptable:///run/Dune%20Weaver?open=1')
   })
 
   it('parses GitHub library input', () => {

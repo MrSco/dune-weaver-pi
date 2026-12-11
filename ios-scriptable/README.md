@@ -23,10 +23,16 @@ That link never changes: it always serves the newest release.
 
 ## Using it
 
-- **Home Screen icon:** opens straight into the app. At most every 12 hours it checks
-  GitHub for an update and asks before installing it (Update now · Later · Skip this version).
+- **Home Screen icon:** **Add to Home Screen** in the menu copies the link
+  `scriptable:///run/Dune%20Weaver?open=1` and opens Shortcuts: add an **Open URLs** action,
+  paste the link, then the shortcut's name › **Add to Home Screen**. That icon opens straight
+  into the app. (Scriptable's own Add to Home Screen opens the menu instead.)
+- **Updates:** opening the app (Home Screen icon or the menu's **Open**) checks GitHub at most
+  every 12 hours and asks before installing (Update now · Later · Skip this version).
+  **Check for updates** in the menu checks right away.
 - **Run it inside Scriptable:** a menu with **Open**, **Check for updates**, **Download all
-  patterns**, **Pattern libraries**, **Change table address**, **Add to Home Screen**.
+  patterns**, **Pattern libraries**, **Change table address**, **Add to Home Screen**,
+  **Copy diagnostics** (a log of the last session, for bug reports).
 - **Patterns:** the library is the `patterns/` folder of the release on GitHub. Each pattern
   downloads the first time it's previewed or played and is kept in iCloud Drive › Scriptable ›
   DuneWeaver › patterns. **Download all patterns** gets the whole library for offline use. Your

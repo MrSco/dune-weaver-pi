@@ -777,6 +777,11 @@ const BRIDGE_WAIT_JS =
  * in the app, so a plain `!== undefined` check sent a normal launch down the
  * silent Siri path.
  */
+/** Link that runs the script and goes straight into the app (for a Home Screen shortcut). */
+function homeScreenRunUrl(scriptName) {
+  return `scriptable:///run/${encodeURIComponent(scriptName)}?open=1`
+}
+
 function hasShortcutInput(a) {
   return Boolean(a) && a.shortcutParameter !== undefined && a.shortcutParameter !== null
 }
@@ -1504,16 +1509,27 @@ async function runInScriptable() {
     await a.presentAlert()
   }
 
-  /** Scriptable's own "Add to Home Screen" lives in the script's settings. */
+  /**
+   * A Home Screen icon that opens straight into the app: a one-action shortcut
+   * ("Open URLs" with homeScreenRunUrl). Scriptable's own Add to Home Screen
+   * opened this menu instead, so walk the person through Shortcuts.
+   */
   async function offerHomeScreen() {
+    const url = homeScreenRunUrl(Script.name())
     const a = new Alert()
-    a.title = 'Add Dune Weaver to your Home Screen?'
+    a.title = 'Add Dune Weaver to your Home Screen'
     a.message =
-      'Open it with one tap like any app. Scriptable will open this script’s settings: tap “Add to Home Screen” and follow the steps.'
-    a.addAction('Add to Home Screen')
+      'This makes an icon that opens straight into Dune Weaver and checks for updates.\n\n' +
+      '1. Tap “Copy link & open Shortcuts”.\n' +
+      '2. In the new shortcut, tap Add Action, search “Open URLs” and add it.\n' +
+      '3. Tap URL in that action and paste.\n' +
+      '4. Tap the shortcut’s name at the top › Add to Home Screen, then pick a name and icon.\n\n' +
+      `The link: ${url}`
+    a.addAction('Copy link & open Shortcuts')
     a.addCancelAction('Not now')
     if ((await a.presentAlert()) === -1) return false
-    Safari.open(`scriptable:///open/${encodeURIComponent(Script.name())}?openSettings=true`)
+    Pasteboard.copyString(url)
+    Safari.open('shortcuts://create-shortcut')
     return true
   }
 
@@ -1648,14 +1664,16 @@ async function runInScriptable() {
       return
     }
     cfg = updated
-  } else if (!fromHomeScreen) {
-    if ((await showMenu()) !== 'open') {
+  } else {
+    if (!fromHomeScreen && (await showMenu()) !== 'open') {
       Script.complete()
       return
     }
-  } else if ((await maybeOfferUpdate(false)) === 'restart') {
-    Script.complete()
-    return
+    // Home Screen icon or the menu's Open: check for an update (at most every 12 h).
+    if ((await maybeOfferUpdate(false)) === 'restart') {
+      Script.complete()
+      return
+    }
   }
 
   await ensureDefaultLibrary()
@@ -1948,6 +1966,7 @@ const DUNE_WEAVER_EXPORTS = {
   buildBridgeReplyJs,
   runInScriptable,
   hasShortcutInput,
+  homeScreenRunUrl,
 }
 
 /** Show a startup failure where the person will actually see it. */
