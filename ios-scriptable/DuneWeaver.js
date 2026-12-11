@@ -1256,10 +1256,10 @@ async function runInScriptable() {
     await progress.closed
   }
 
-  async function githubApi(path) {
+  async function githubApi(path, timeoutSec) {
     const r = new Request(`https://api.github.com/${path}`)
     r.headers = { Accept: 'application/vnd.github+json', 'User-Agent': 'DuneWeaver-Scriptable' }
-    r.timeoutInterval = 60
+    r.timeoutInterval = timeoutSec || 60
     const text = await r.loadString()
     const status = (r.response && r.response.statusCode) || 0
     if (status === 403 || status === 429) {
@@ -1271,10 +1271,13 @@ async function runInScriptable() {
   }
 
   /** List a library's patterns at the branch's current commit. */
-  async function fetchLibrary(spec) {
+  async function fetchLibrary(spec, timeoutSec) {
     const ref = spec.ref || 'HEAD'
-    const commit = await githubApi(`repos/${spec.repo}/commits/${ref.split('/').map(encodeURIComponent).join('/')}`)
-    const tree = await githubApi(`repos/${spec.repo}/git/trees/${commit.sha}?recursive=1`)
+    const commit = await githubApi(
+      `repos/${spec.repo}/commits/${ref.split('/').map(encodeURIComponent).join('/')}`,
+      timeoutSec
+    )
+    const tree = await githubApi(`repos/${spec.repo}/git/trees/${commit.sha}?recursive=1`, timeoutSec)
     const lib = buildLibraryCatalog(spec, commit.sha, tree.tree)
     if (!lib.files.length) throw new Error(`No patterns (.thr files) found in ${spec.repo}.`)
     return lib
@@ -1298,6 +1301,10 @@ async function runInScriptable() {
   }
 
   function removeLibrary(repo) {
+    if (repo.toLowerCase() === DEFAULT_EXTRA_LIBRARY.repo.toLowerCase()) {
+      cfg = { ...loadConfig(), defaultLibraryAdded: true } // removed on purpose: don't re-add
+      saveConfig(cfg)
+    }
     const lib = loadLibraries().find((l) => l.repo === repo)
     const next = loadLibraries().filter((l) => l.repo !== repo)
     writeJsonFile(LIBRARIES_FILE, next)
@@ -1338,6 +1345,27 @@ async function runInScriptable() {
       await progress.update(`Couldn't add ${spec.repo}: ${(err && err.message) || err}`, 1)
     }
     await progress.closed
+  }
+
+  /**
+   * The community library is on by default: add it once, quietly, the first
+   * time the app opens. Offline or rate-limited: try again next launch.
+   * Removing it in Pattern libraries keeps it removed.
+   */
+  async function ensureDefaultLibrary() {
+    const c = loadConfig()
+    if (c.defaultLibraryAdded) return
+    const libs = loadLibraries()
+    const repo = DEFAULT_EXTRA_LIBRARY.repo
+    if (!libs.some((l) => l.repo.toLowerCase() === repo.toLowerCase())) {
+      try {
+        saveLibrary(await fetchLibrary({ ...DEFAULT_EXTRA_LIBRARY, folder: libraryFolderFor(repo, libs) }, 10))
+      } catch {
+        return
+      }
+    }
+    cfg = { ...loadConfig(), defaultLibraryAdded: true }
+    saveConfig(cfg)
   }
 
   async function manageLibraries() {
@@ -1548,6 +1576,7 @@ async function runInScriptable() {
     return
   }
 
+  await ensureDefaultLibrary()
   const status = await probeStatus(cfg.boardUrl)
   if (status) {
     cfg = rememberBoard(loadConfig(), status)

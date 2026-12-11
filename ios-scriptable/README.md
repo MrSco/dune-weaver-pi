@@ -33,9 +33,10 @@ That link never changes: it always serves the newest release.
   own `.thr` files go in the same folder (or use the app's upload button). An update replaces
   library patterns that changed and never touches your own.
 - **More patterns:** **Pattern libraries** adds any GitHub repository of `.thr` files on top of
-  the built-in ones. One tap adds the community library
+  the built-in ones. The community library
   [tsudonymn/sand-patterns](https://github.com/tsudonymn/sand-patterns) (782 patterns, about
-  280 MB if you download them all); **Add a GitHub library…** takes `owner/repo` or a github.com
+  280 MB if you download them all) is added the first time the app opens (remove it there if
+  you don't want it); **Add a GitHub library…** takes `owner/repo` or a github.com
   link to a folder. Its patterns show up in their own category, download when opened or played,
   and stay through app updates. **Check … for new patterns** picks up additions; **Remove**
   deletes its downloads and keeps your own files. Most community patterns are over 90 KB, so on
