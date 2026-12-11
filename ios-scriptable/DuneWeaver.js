@@ -58,6 +58,11 @@ const PATTERN_EXT_RE = /\.(thr|gcode|gc|nc)$/i
 const DEFAULT_BOARD_URL = 'http://duneweaver.local'
 /** How long the WebView side holds an idle long-poll before releasing it. */
 const BRIDGE_IDLE_RELEASE_MS = 15000
+/** Replies bigger than this go to the page in pieces (one evaluateJavaScript each). */
+const BRIDGE_CHUNK_CHARS = 16 * 1024
+/** A call the app never answers fails after this instead of hanging the page. */
+const BRIDGE_CALL_TIMEOUT_MS = 120000
+const DIAGNOSTICS_FILE = 'diagnostics.txt'
 
 // =============================================================================
 // Pure helpers (exported for Vitest; no Scriptable globals touched here)
@@ -606,9 +611,10 @@ async function executeShortcutAction(rawInput, deps) {
  * answers each with __DW_BRIDGE_RESOLVE__. Only one evaluateJavaScript is ever
  * in flight, and calls queued while others run are picked up by the next wait.
  */
-function buildWebViewBridgeShim(boardUrl, idleReleaseMs) {
+function buildWebViewBridgeShim(boardUrl, idleReleaseMs, callTimeoutMs) {
   const safeUrl = JSON.stringify(boardUrl)
   const releaseMs = Number(idleReleaseMs) > 0 ? Number(idleReleaseMs) : BRIDGE_IDLE_RELEASE_MS
+  const timeoutMs = Number(callTimeoutMs) > 0 ? Number(callTimeoutMs) : BRIDGE_CALL_TIMEOUT_MS
   return `
 (function() {
   if (window.__SCRIPTABLE_BRIDGE__) return;
@@ -633,11 +639,29 @@ function buildWebViewBridgeShim(boardUrl, idleReleaseMs) {
   function invoke(method, args) {
     return new Promise(function(resolve, reject) {
       var id = nextId++;
-      pending[id] = { resolve: resolve, reject: reject };
+      var timer = method === 'log' ? null : setTimeout(function() {
+        if (!pending[id]) return;
+        delete pending[id];
+        reject(new Error('The Dune Weaver app did not answer (' + method + ')'));
+        log('timeout: ' + method + ' #' + id);
+      }, ${timeoutMs});
+      pending[id] = { resolve: resolve, reject: reject, timer: timer, buf: '' };
       queue.push({ id: id, method: method, args: args });
       flush();
     });
   }
+
+  // Page-side problems go to the app's diagnostics log (Copy diagnostics).
+  var logged = 0;
+  function log(msg) {
+    if (logged++ > 40) return;
+    invoke('log', [String(msg).slice(0, 500)]).catch(function() {});
+  }
+  window.addEventListener('error', function(e) { log('error: ' + (e && e.message)); });
+  window.addEventListener('unhandledrejection', function(e) {
+    var r = e && e.reason;
+    log('unhandled: ' + ((r && r.message) || r));
+  });
 
   window.__DW_BRIDGE_WAIT__ = function(done) {
     if (waiter) release('[]');
@@ -646,10 +670,19 @@ function buildWebViewBridgeShim(boardUrl, idleReleaseMs) {
     flush();
   };
 
+  // Large replies arrive as pieces of the JSON text; the last one resolves.
+  window.__DW_BRIDGE_CHUNK__ = function(id, part, last) {
+    var entry = pending[id];
+    if (!entry) return;
+    entry.buf += part;
+    if (last) window.__DW_BRIDGE_RESOLVE__(id, entry.buf, null);
+  };
+
   window.__DW_BRIDGE_RESOLVE__ = function(id, encodedResult, errorMessage) {
     var entry = pending[id];
     if (!entry) return;
     delete pending[id];
+    if (entry.timer) clearTimeout(entry.timer);
     if (errorMessage) {
       entry.reject(new Error(errorMessage));
       return;
@@ -689,6 +722,26 @@ function injectBridgeShim(html, shimJs) {
   if (!headMatch) return `${tag}\n${html}`
   const at = headMatch.index + headMatch[0].length
   return `${html.slice(0, at)}\n${tag}${html.slice(at)}`
+}
+
+/**
+ * JS for one bridge answer as one or more evaluateJavaScript calls: small
+ * replies in one, large ones (e.g. a long pattern list) in pieces.
+ */
+function buildBridgeReplyJs(id, result, error, chunkChars) {
+  if ((error !== undefined && error !== null) || result === undefined) {
+    return [buildBridgeResolveJs(id, result, error)]
+  }
+  const size = Number(chunkChars) > 0 ? Number(chunkChars) : BRIDGE_CHUNK_CHARS
+  const encoded = JSON.stringify(result)
+  if (encoded.length <= size) return [buildBridgeResolveJs(id, result)]
+  const idJs = JSON.stringify(Number(id))
+  const out = []
+  for (let i = 0; i < encoded.length; i += size) {
+    const last = i + size >= encoded.length
+    out.push(`window.__DW_BRIDGE_CHUNK__(${idJs}, ${JSON.stringify(encoded.slice(i, i + size))}, ${last})`)
+  }
+  return out
 }
 
 /** JS for one bridge answer, safe to pass to WebView.evaluateJavaScript. */
@@ -1425,6 +1478,23 @@ async function runInScriptable() {
     }
   }
 
+  /** Copy the last session's log (written when the app closes) to paste into a bug report. */
+  async function copyDiagnostics() {
+    const path = fm.joinPath(rootDir, DIAGNOSTICS_FILE)
+    const a = new Alert()
+    if (fm.fileExists(path)) {
+      await ensureDownloaded(path)
+      Pasteboard.copyString(fm.readString(path))
+      a.title = 'Diagnostics copied'
+      a.message = 'The log from the last time Dune Weaver was open is on the clipboard. Paste it into your message.'
+    } else {
+      a.title = 'No diagnostics yet'
+      a.message = 'Open Dune Weaver, wait for the problem, close it, then come back here.'
+    }
+    a.addCancelAction('OK')
+    await a.presentAlert()
+  }
+
   /** Scriptable's own "Add to Home Screen" lives in the script's settings. */
   async function offerHomeScreen() {
     const a = new Alert()
@@ -1486,6 +1556,7 @@ async function runInScriptable() {
       a.addAction('Pattern libraries')
       a.addAction('Change table address')
       a.addAction('Add to Home Screen')
+      a.addAction('Copy diagnostics')
       a.addCancelAction('Close')
       const choice = await a.presentSheet()
       if (choice === 0) return 'open'
@@ -1500,6 +1571,8 @@ async function runInScriptable() {
         if (updated) cfg = updated
       } else if (choice === 5) {
         if (await offerHomeScreen()) return 'exit'
+      } else if (choice === 6) {
+        await copyDiagnostics()
       } else {
         return 'exit'
       }
@@ -1621,9 +1694,53 @@ async function runInScriptable() {
   // (settings and preview cache survive relaunches).
   await webView.loadHTML(html, `${cfg.boardUrl}/`)
 
+  // Diagnostics: what the page asked for, how long it took, what failed.
+  const diag = []
+  const startedAt = Date.now()
+  let diagWrittenAt = 0
+  const note = (line) => {
+    diag.push(`+${((Date.now() - startedAt) / 1000).toFixed(1)}s ${line}`)
+    if (diag.length > 400) diag.splice(0, diag.length - 400)
+  }
+  const writeDiagnostics = () => {
+    diagWrittenAt = Date.now()
+    try {
+      const catalog = loadCatalog()
+      const header = [
+        `Dune Weaver ${cfg.installedVersion || APP_VERSION} · ${new Date(startedAt).toISOString()}`,
+        `table ${cfg.boardUrl} · ${(catalog.files || []).length} built-in + ${libraryFiles().length} library patterns`,
+      ]
+      fm.writeString(fm.joinPath(rootDir, DIAGNOSTICS_FILE), header.concat(diag).join('\n'))
+    } catch {
+      // diagnostics are best effort
+    }
+  }
+  note('ui loaded')
+
+  /** Send one reply to the page; never leave the page waiting on a lost reply. */
+  async function sendReply(call, result, error) {
+    const parts = buildBridgeReplyJs(call.id, result, error)
+    for (const js of parts) {
+      try {
+        await webView.evaluateJavaScript(js, false)
+      } catch (err) {
+        note(`reply failed: ${call.method} #${call.id} (${parts.length} parts): ${(err && err.message) || err}`)
+        try {
+          await webView.evaluateJavaScript(buildBridgeResolveJs(call.id, undefined, 'The reply could not be delivered'), false)
+        } catch {
+          // page went away
+        }
+        return
+      }
+    }
+  }
+
   async function handleBridgeCall(call) {
     const a = call.args || []
     switch (call.method) {
+      case 'log':
+        note(`page ${a[0]}`)
+        return true
       case 'httpRequest':
         return nativeHttpRequest(a[0])
       case 'uploadFile':
@@ -1667,24 +1784,40 @@ async function runInScriptable() {
       // One at a time: the ESP32 serves one request at a time anyway, and it
       // keeps a single evaluateJavaScript in flight.
       for (const call of calls) {
-        let js
+        const t0 = Date.now()
+        let result
+        let error
         try {
-          js = buildBridgeResolveJs(call.id, await handleBridgeCall(call))
+          result = await handleBridgeCall(call)
         } catch (err) {
-          js = buildBridgeResolveJs(call.id, undefined, err)
+          error = err
         }
-        try {
-          await webView.evaluateJavaScript(js, false)
-        } catch {
-          // Page went away; the next wait re-arms or the loop ends.
+        if (call.method !== 'log') {
+          const what =
+            call.method === 'httpRequest' && call.args && call.args[0]
+              ? `GET ${String(call.args[0].url || '').replace(cfg.boardUrl, '')}`
+              : `${call.method}${call.args && typeof call.args[0] === 'string' ? ` ${call.args[0]}` : ''}`
+          const size = error ? '' : ` ${result === undefined ? 0 : JSON.stringify(result).length}B`
+          const outcome = error
+            ? `ERROR ${(error && error.message) || error}`
+            : call.method === 'httpRequest'
+              ? `HTTP ${result && result.status}`
+              : 'ok'
+          // Status polls are frequent: keep only the slow or failed ones.
+          const routine = call.method === 'httpRequest' && !error && Date.now() - t0 < 2000 && /sand_status/.test(what)
+          if (!routine) note(`${what} ${Date.now() - t0}ms${size} ${outcome}`)
         }
+        await sendReply(call, result, error)
       }
+      if (Date.now() - diagWrittenAt > 5000) writeDiagnostics()
     }
   }
 
   pumpBridge()
   await webView.present(true)
   open = false
+  note('closed')
+  writeDiagnostics()
   Script.complete()
 }
 
@@ -1803,6 +1936,7 @@ const DUNE_WEAVER_EXPORTS = {
   buildWebViewBridgeShim,
   injectBridgeShim,
   buildBridgeResolveJs,
+  buildBridgeReplyJs,
   runInScriptable,
   hasShortcutInput,
 }

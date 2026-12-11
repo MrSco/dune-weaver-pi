@@ -48,7 +48,8 @@ interface LauncherExports {
   DEFAULT_EXTRA_LIBRARY: { repo: string }
   resolvePatternQuery(q: string, entries: Array<{ path: string; name: string }>): { path: string } | null
   executeShortcutAction(input: unknown, deps: Record<string, unknown>): Promise<string>
-  buildWebViewBridgeShim(boardUrl: string, idleReleaseMs?: number): string
+  buildWebViewBridgeShim(boardUrl: string, idleReleaseMs?: number, callTimeoutMs?: number): string
+  buildBridgeReplyJs(id: number, result?: unknown, error?: unknown, chunkChars?: number): string[]
   injectBridgeShim(html: string, shim: string): string
   buildBridgeResolveJs(id: number, result?: unknown, error?: unknown): string
   hasShortcutInput(a: unknown): boolean
@@ -394,25 +395,28 @@ describe('WebView bridge shim', () => {
     vi.useRealTimers()
   })
 
-  function install(idleMs?: number): ScriptableBridge {
-    new Function(L.buildWebViewBridgeShim('http://dw.local', idleMs))()
+  function install(idleMs?: number, callTimeoutMs?: number): ScriptableBridge {
+    new Function(L.buildWebViewBridgeShim('http://dw.local', idleMs, callTimeoutMs))()
     return window.__SCRIPTABLE_BRIDGE__ as ScriptableBridge
   }
 
   /** Simulate the Scriptable side: one long-poll, answer every call in order. */
-  async function serveOnce(handler: (call: { id: number; method: string; args: unknown[] }) => unknown) {
+  async function serveOnce(
+    handler: (call: { id: number; method: string; args: unknown[] }) => unknown,
+    chunkChars?: number
+  ) {
     const raw = await new Promise<string>((resolve) => {
       new Function('completion', L.BRIDGE_WAIT_JS)(resolve)
     })
     const calls = JSON.parse(raw) as Array<{ id: number; method: string; args: unknown[] }>
     for (const call of calls) {
-      let js: string
+      let parts: string[]
       try {
-        js = L.buildBridgeResolveJs(call.id, await handler(call))
+        parts = L.buildBridgeReplyJs(call.id, await handler(call), undefined, chunkChars)
       } catch (err) {
-        js = L.buildBridgeResolveJs(call.id, undefined, err)
+        parts = L.buildBridgeReplyJs(call.id, undefined, err)
       }
-      new Function(js)()
+      for (const js of parts) new Function(js)()
     }
     return calls
   }
@@ -447,6 +451,35 @@ describe('WebView bridge shim', () => {
       body: '{"state":"Idle","note":"</script>   ok"}',
     })
     await expect(late).resolves.toBe('0 0\n1 1\n')
+  })
+
+  it('delivers a large reply (a long pattern list) in pieces', async () => {
+    const bridge = install()
+    const entries = Array.from({ length: 882 }, (_, i) => ({
+      path: `sand-patterns/p-${i} "q" \u2028 é 😀.thr`,
+      name: `p-${i}`,
+      category: 'sand-patterns',
+      size: i,
+      date_modified: 0,
+    }))
+    const p = bridge.listLocalPatterns!()
+    const parts = L.buildBridgeReplyJs(1, entries, undefined, 4096)
+    expect(parts.length).toBeGreaterThan(10)
+    await serveOnce(() => entries, 4096)
+    await expect(p).resolves.toEqual(entries)
+    expect(L.buildBridgeReplyJs(2, { ok: 1 })).toHaveLength(1) // small replies stay one call
+  })
+
+  it('fails a call the app never answers instead of hanging the page', async () => {
+    vi.useFakeTimers()
+    const bridge = install(undefined, 5000)
+    const p = bridge.listLocalPatterns!()
+    const settled = p.then(
+      () => 'resolved',
+      (e: Error) => e.message
+    )
+    await vi.advanceTimersByTimeAsync(5000)
+    await expect(settled).resolves.toBe('The Dune Weaver app did not answer (listLocalPatterns)')
   })
 
   it('rejects the caller when Scriptable reports an error', async () => {
