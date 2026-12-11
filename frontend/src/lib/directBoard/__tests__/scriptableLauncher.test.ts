@@ -421,6 +421,19 @@ describe('WebView bridge shim', () => {
     return calls
   }
 
+  it('fills in console methods the Scriptable web view lacks', () => {
+    const original = console.debug
+    // @ts-expect-error simulate the iPhone web view
+    console.debug = undefined
+    try {
+      install()
+      expect(typeof console.debug).toBe('function')
+      expect(() => console.debug('ok')).not.toThrow()
+    } finally {
+      console.debug = original
+    }
+  })
+
   it('installs the bridge contract and enables direct mode', () => {
     const bridge = install()
     expect(bridge.boardUrl).toBe('http://dw.local')

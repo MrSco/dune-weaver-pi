@@ -315,9 +315,12 @@ export function BrowsePage() {
           fetchPreviewsBatch(uncachedInitial)
         }
 
-        // Check if ALL patterns are cached (for Cache All button)
-        const allCachedPreviews = await getPreviewsFromCache(allPaths)
-        setAllCached(allCachedPreviews.size === allPaths.length)
+        // Check if ALL patterns are cached (for Cache All button). Don't hold
+        // the page for it: with a big library this read queues behind every
+        // preview being saved and can take many seconds.
+        getPreviewsFromCache(allPaths)
+          .then((allCachedPreviews) => setAllCached(allCachedPreviews.size === allPaths.length))
+          .catch(() => {})
       }
     } catch (error) {
       console.error('Error fetching patterns:', error)

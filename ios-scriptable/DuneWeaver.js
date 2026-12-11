@@ -619,6 +619,15 @@ function buildWebViewBridgeShim(boardUrl, idleReleaseMs, callTimeoutMs) {
 (function() {
   if (window.__SCRIPTABLE_BRIDGE__) return;
   window.__DUNE_WEAVER_DIRECT_MODE__ = true;
+  // Scriptable's web view lacks some console methods (console.debug): calling
+  // one throws and breaks whatever called it. Fill the gaps with no-ops.
+  (function() {
+    var c = window.console = window.console || {};
+    var base = typeof c.log === 'function' ? c.log : function() {};
+    ['log', 'debug', 'info', 'warn', 'error', 'trace', 'table', 'group', 'groupCollapsed', 'groupEnd', 'time', 'timeEnd'].forEach(function(name) {
+      if (typeof c[name] !== 'function') c[name] = base;
+    });
+  })();
   var nextId = 1;
   var pending = {};
   var queue = [];

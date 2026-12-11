@@ -24,6 +24,16 @@ interface CacheEntry {
 
 let previewCacheDB: IDBDatabase | null = null
 
+// Scriptable's iPhone web view has no console.debug: calling it throws, and a
+// throw inside an IndexedDB handler aborts the open and leaves callers waiting.
+function debugLog(...args: unknown[]) {
+  try {
+    if (typeof console.debug === 'function') console.debug(...args)
+  } catch {
+    // logging must never break the cache
+  }
+}
+
 // In-memory cache for faster access during session
 const memoryCache = new Map<string, PreviewData>()
 const MAX_MEMORY_CACHE_SIZE = 100
@@ -47,7 +57,7 @@ export async function initPreviewCacheDB(): Promise<IDBDatabase> {
     previewCacheDBUnavailable =
       reason instanceof Error ? reason : new Error('Preview cache database unavailable')
     previewCacheDBOpening = null
-    console.debug('Preview cache database unavailable; using memory cache only')
+    debugLog('Preview cache database unavailable; using memory cache only')
     return previewCacheDBUnavailable
   }
 
@@ -85,7 +95,7 @@ export async function initPreviewCacheDB(): Promise<IDBDatabase> {
       clearTimeout(timer)
       previewCacheDB = request.result
       previewCacheDBOpening = null
-      console.debug('Preview cache database opened successfully')
+      debugLog('Preview cache database opened successfully')
       resolve(previewCacheDB)
     }
 
@@ -97,7 +107,7 @@ export async function initPreviewCacheDB(): Promise<IDBDatabase> {
       store.createIndex('lastAccessed', 'lastAccessed', { unique: false })
       store.createIndex('size', 'size', { unique: false })
 
-      console.debug('Preview cache database schema created')
+      debugLog('Preview cache database schema created')
     }
   })
   return previewCacheDBOpening
@@ -196,7 +206,7 @@ export async function savePreviewToCache(pattern: string, previewData: PreviewDa
       const request = store.put(cacheEntry)
 
       request.onsuccess = () => {
-        console.debug(`Preview cached for ${pattern} (${(size / 1024).toFixed(1)}KB)`)
+        debugLog(`Preview cached for ${pattern} (${(size / 1024).toFixed(1)}KB)`)
         resolve()
       }
 
@@ -243,7 +253,7 @@ async function managePreviewCacheSize(newItemSize: number): Promise<void> {
       return // No cleanup needed
     }
 
-    console.debug(
+    debugLog(
       `Cache size would exceed limit (${((currentSize + newItemSize) / 1024 / 1024).toFixed(1)}MB), cleaning up...`
     )
 
@@ -273,7 +283,7 @@ async function managePreviewCacheSize(newItemSize: number): Promise<void> {
           freedSpace += entry.size
           // Also remove from memory cache
           memoryCache.delete(entry.pattern)
-          console.debug(
+          debugLog(
             `Evicted cached preview for ${entry.pattern} (${(entry.size / 1024).toFixed(1)}KB)`
           )
           resolve()
@@ -282,7 +292,7 @@ async function managePreviewCacheSize(newItemSize: number): Promise<void> {
       })
     }
 
-    console.debug(`Freed ${(freedSpace / 1024 / 1024).toFixed(1)}MB from preview cache`)
+    debugLog(`Freed ${(freedSpace / 1024 / 1024).toFixed(1)}MB from preview cache`)
   } catch (error) {
     logCacheError(`Error managing cache size`, error)
   }
@@ -302,7 +312,7 @@ export async function clearPatternFromCache(pattern: string): Promise<void> {
     await new Promise<void>((resolve, reject) => {
       const deleteRequest = store.delete(pattern)
       deleteRequest.onsuccess = () => {
-        console.debug(`Cleared ${pattern} from cache`)
+        debugLog(`Cleared ${pattern} from cache`)
         resolve()
       }
       deleteRequest.onerror = () => reject(deleteRequest.error)
