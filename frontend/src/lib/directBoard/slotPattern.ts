@@ -13,6 +13,8 @@ export const LITTLEFS_ACTIVE_SLOT = 'current.thr'
 export const SLOT_PATTERN_STORAGE_KEY = 'duneweaver_direct_slot_pattern'
 
 let slotPattern: string | null | undefined
+/** Slot content read from the board when the phone doesn't know what's in it. */
+let boardSlotRead: Promise<string> | null = null
 
 function readStorage(): string | null {
   try {
@@ -47,6 +49,7 @@ export function getSlotPattern(): string | null {
 export function setSlotPattern(path: string | null): void {
   const clean = path ? path.replace(/^\/+/, '') : null
   slotPattern = clean
+  boardSlotRead = null
   writeStorage(clean)
   const bridge = getScriptableBridge()
   if (bridge?.setSlotPattern) {
@@ -77,7 +80,23 @@ export function resolveSlotFile(file: string | null): string | null {
   return getSlotPattern() ?? file
 }
 
-/** Test hook: forget the in-memory value so the next read comes from storage. */
+/**
+ * Read the slot once from the board (a play started elsewhere, e.g. before
+ * this app knew to remember it) and reuse it until the slot stops playing.
+ * A failed read is reused too, so it isn't retried on every status poll.
+ */
+export function readBoardSlotOnce(read: () => Promise<string>): Promise<string> {
+  if (!boardSlotRead) boardSlotRead = read()
+  return boardSlotRead
+}
+
+/** The board isn't playing the slot any more: forget what was read from it. */
+export function forgetBoardSlotRead(): void {
+  boardSlotRead = null
+}
+
+/** Test hook: forget the in-memory values so the next read comes from storage. */
 export function resetSlotPatternCache(): void {
   slotPattern = undefined
+  boardSlotRead = null
 }

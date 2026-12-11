@@ -22,7 +22,7 @@ import {
   type SandStatusResponse,
   type ScriptableHttpResponse,
 } from './types'
-import { LITTLEFS_ACTIVE_SLOT, resolveSlotFile, setSlotPattern } from './slotPattern'
+import { LITTLEFS_ACTIVE_SLOT, isSlotFile, readBoardSlotOnce, resolveSlotFile, setSlotPattern } from './slotPattern'
 
 const LOCAL_PLAYLISTS_KEY = 'duneweaver_direct_playlists'
 const LOCAL_PATTERNS_FALLBACK_KEY = 'duneweaver_direct_patterns'
@@ -243,12 +243,21 @@ export class DirectBoardTransport {
   async readPatternContent(patternPath: string): Promise<string> {
     const clean = patternPath.replace(/^\/+/, '')
     const bridge = getScriptableBridge()
+    const status = this.hooks.getLatestStatus?.() ?? null
+    const sdLess = Boolean(status) && status?.sd_ok !== true
+
+    // SD-less slot we can't name (started before this app remembered it, or
+    // elsewhere): read what's actually in it from the board.
+    if (sdLess && isSlotFile(clean)) {
+      return readBoardSlotOnce(() => this.fetchBoardSlot())
+    }
 
     if (bridge?.readLocalPattern) {
       try {
         return await bridge.readLocalPattern(clean)
-      } catch {
-        // Fall through to SD if board has SD
+      } catch (err) {
+        // No SD card to fall back to: don't ask the board for /sd/ files.
+        if (sdLess) throw err
       }
     }
 
@@ -266,6 +275,14 @@ export class DirectBoardTransport {
     const res = await this.rawFetch(`/sd/patterns/${encodedPath}`, { timeoutMs: 15000 })
     if (res.status < 200 || res.status >= 300) {
       throw new Error(`HTTP ${res.status}: failed to fetch pattern ${clean}`)
+    }
+    return res.body
+  }
+
+  private async fetchBoardSlot(): Promise<string> {
+    const res = await this.rawFetch(`/${LITTLEFS_ACTIVE_SLOT}`, { timeoutMs: 15000 })
+    if (res.status < 200 || res.status >= 300 || parseThr(res.body).length === 0) {
+      throw new Error(`The pattern on the table couldn't be read (HTTP ${res.status})`)
     }
     return res.body
   }
@@ -556,7 +573,20 @@ export class DirectBoardTransport {
 
     if (pathname === '/get_theta_rho_coordinates') {
       const fileName = String(body.file_name || params.get('file_name') || '')
-      const content = await this.readPatternContent(resolveSlotFile(fileName))
+      const resolved = resolveSlotFile(fileName)
+      let content: string
+      try {
+        content = await this.readPatternContent(resolved)
+      } catch (err) {
+        if (!isSlotFile(fileName)) throw err
+        // Slot pattern we can't read from the phone: use what's on the board,
+        // and if the board won't hand it over, show no live preview (no error).
+        try {
+          content = await readBoardSlotOnce(() => this.fetchBoardSlot())
+        } catch {
+          return { coordinates: [] } as T
+        }
+      }
       const pts = parseThr(content)
       return { coordinates: pts.map((p) => [p.theta, p.rho]) } as T
     }

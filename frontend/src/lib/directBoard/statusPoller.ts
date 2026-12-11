@@ -13,7 +13,7 @@
 
 import type { StatusData } from '@/stores/useStatusStore'
 import type { SandStatusResponse } from './types'
-import { resolveSlotFile, syncSlotPatternFromBridge } from './slotPattern'
+import { forgetBoardSlotRead, isSlotFile, resolveSlotFile, syncSlotPatternFromBridge } from './slotPattern'
 
 export const POLL_ACTIVE_MS = 1000
 export const POLL_IDLE_MS = 8000
@@ -65,6 +65,7 @@ export function mapSandStatusToStatusData(raw: SandStatusResponse): StatusData {
 
   // SD-less Mini: the board only knows "current.thr"; show the pattern we put there.
   const currentFile = resolveSlotFile(normalizeFilePath(raw.file))
+  if (!isSlotFile(raw.file)) forgetBoardSlotRead()
   const playlistActive = Boolean(raw.playlist?.active)
   const pauseRemaining =
     typeof raw.playlist?.pause_remaining === 'number' && raw.playlist.pause_remaining > 0

@@ -301,6 +301,55 @@ describe('DirectBoardTransport', () => {
     expect(coords.coordinates).toHaveLength(3)
   })
 
+  it('reads an unknown SD-less slot from the board once and never asks for /sd/ files', async () => {
+    setSlotPattern(null)
+    resetSlotPatternCache()
+    localStorage.removeItem(SLOT_PATTERN_STORAGE_KEY)
+    const calls: string[] = []
+    let slotStatus = 200
+    window.__SCRIPTABLE_BRIDGE__ = {
+      boardUrl: 'http://dwmp.local',
+      httpRequest: async (req) => {
+        calls.push(req.url.replace('http://dwmp.local', ''))
+        if (req.url.endsWith('/current.thr')) {
+          return { status: slotStatus, headers: {}, body: slotStatus === 200 ? '0 0\n1 0.5\n2 1\n' : 'busy' }
+        }
+        return { status: 404, headers: {}, body: '' }
+      },
+      readLocalPattern: async (p) => {
+        throw new Error(`Pattern not found: ${p}`)
+      },
+    }
+    const transport = new DirectBoardTransport('http://dwmp.local', {
+      getLatestStatus: () => ({ state: 'Run', running: true, file: '/localfs/current.thr' }), // no sd_ok -> SD-less
+    })
+    const coords = () =>
+      transport.request<{ coordinates: number[][] }>('/get_theta_rho_coordinates', {
+        method: 'POST',
+        body: { file_name: 'current.thr' },
+      })
+
+    expect((await coords()).coordinates).toHaveLength(3)
+    const previews = await transport.request<Record<string, { error?: string; last_coordinate: unknown }>>(
+      '/preview_thr_batch',
+      { method: 'POST', body: { file_names: ['current.thr'] } }
+    )
+    expect(previews['current.thr'].error).toBeUndefined() // jsdom has no canvas pixels; the read is what matters
+    expect(previews['current.thr'].last_coordinate).toEqual({ x: 2, y: 1 })
+    expect(calls).toEqual(['/current.thr']) // read once, reused
+
+    // A missing library pattern on an SD-less table fails without an /sd/ request
+    await expect(transport.readPatternContent('gone.thr')).rejects.toThrow('Pattern not found')
+    expect(calls.some((c) => c.startsWith('/sd/'))).toBe(false)
+
+    // Slot stops playing -> forgotten; a board that won't hand it over -> no preview, no error, no retry storm
+    mapSandStatusToStatusData({ state: 'Idle', running: false })
+    slotStatus = 503
+    expect((await coords()).coordinates).toEqual([])
+    expect((await coords()).coordinates).toEqual([])
+    expect(calls.filter((c) => c === '/current.thr')).toHaveLength(2)
+  })
+
   it('remembers the SD-less slot across relaunches and picks up Siri plays', async () => {
     setSlotPattern('/custom/wave.thr')
     resetSlotPatternCache() // simulate a relaunch: memory gone, localStorage kept
