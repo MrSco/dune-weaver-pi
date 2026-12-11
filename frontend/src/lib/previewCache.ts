@@ -29,19 +29,42 @@ const memoryCache = new Map<string, PreviewData>()
 const MAX_MEMORY_CACHE_SIZE = 100
 
 // Initialize IndexedDB
+// Some web views (e.g. the iPhone app's Scriptable WebView) have no usable
+// IndexedDB. Try once, share the attempt between concurrent callers, and fall
+// back to the memory cache quietly instead of logging an error per preview.
+let previewCacheDBOpening: Promise<IDBDatabase> | null = null
+let previewCacheDBUnavailable: Error | null = null
+
 export async function initPreviewCacheDB(): Promise<IDBDatabase> {
   if (previewCacheDB) return previewCacheDB
+  if (previewCacheDBUnavailable) throw previewCacheDBUnavailable
+  if (previewCacheDBOpening) return previewCacheDBOpening
 
-  return new Promise((resolve, reject) => {
-    const request = indexedDB.open(PREVIEW_CACHE_DB_NAME, PREVIEW_CACHE_DB_VERSION)
+  const markUnavailable = (reason: unknown): Error => {
+    previewCacheDBUnavailable =
+      reason instanceof Error ? reason : new Error('Preview cache database unavailable')
+    previewCacheDBOpening = null
+    console.debug('Preview cache database unavailable; using memory cache only')
+    return previewCacheDBUnavailable
+  }
+
+  previewCacheDBOpening = new Promise<IDBDatabase>((resolve, reject) => {
+    let request: IDBOpenDBRequest
+    try {
+      if (typeof indexedDB === 'undefined') throw new Error('IndexedDB is not available')
+      request = indexedDB.open(PREVIEW_CACHE_DB_NAME, PREVIEW_CACHE_DB_VERSION)
+    } catch (error) {
+      reject(markUnavailable(error))
+      return
+    }
 
     request.onerror = () => {
-      console.error('Failed to open preview cache database')
-      reject(request.error)
+      reject(markUnavailable(request.error))
     }
 
     request.onsuccess = () => {
       previewCacheDB = request.result
+      previewCacheDBOpening = null
       console.debug('Preview cache database opened successfully')
       resolve(previewCacheDB)
     }
@@ -57,6 +80,13 @@ export async function initPreviewCacheDB(): Promise<IDBDatabase> {
       console.debug('Preview cache database schema created')
     }
   })
+  return previewCacheDBOpening
+}
+
+// With no IndexedDB every call fails the same way; say so once (debug), not per call.
+function logCacheError(message: string, error: unknown) {
+  if (previewCacheDBUnavailable) return
+  console.warn(`${message}: ${error}`)
 }
 
 // Get preview from cache (memory first, then IndexedDB)
@@ -95,7 +125,7 @@ export async function getPreviewFromCache(pattern: string): Promise<PreviewData 
       request.onerror = () => reject(request.error)
     })
   } catch (error) {
-    console.warn(`Error getting preview from cache: ${error}`)
+    logCacheError(`Error getting preview from cache`, error)
     return null
   }
 }
@@ -120,10 +150,10 @@ export async function savePreviewToCache(pattern: string, previewData: PreviewDa
       return
     }
 
-    if (!previewCacheDB) await initPreviewCacheDB()
-
-    // Add to memory cache
+    // Memory first, so previews still cache when IndexedDB is unavailable
     addToMemoryCache(pattern, previewData)
+
+    if (!previewCacheDB) await initPreviewCacheDB()
 
     // Calculate size from base64 data
     const size = Math.ceil((previewData.image_data.length * 3) / 4)
@@ -153,7 +183,7 @@ export async function savePreviewToCache(pattern: string, previewData: PreviewDa
       request.onerror = () => reject(request.error)
     })
   } catch (error) {
-    console.warn(`Error saving preview to cache: ${error}`)
+    logCacheError(`Error saving preview to cache`, error)
   }
 }
 
@@ -179,7 +209,7 @@ async function getPreviewCacheSize(): Promise<number> {
       request.onerror = () => reject(request.error)
     })
   } catch (error) {
-    console.warn(`Error getting cache size: ${error}`)
+    logCacheError(`Error getting cache size`, error)
     return 0
   }
 }
@@ -234,7 +264,7 @@ async function managePreviewCacheSize(newItemSize: number): Promise<void> {
 
     console.debug(`Freed ${(freedSpace / 1024 / 1024).toFixed(1)}MB from preview cache`)
   } catch (error) {
-    console.warn(`Error managing cache size: ${error}`)
+    logCacheError(`Error managing cache size`, error)
   }
 }
 
@@ -258,7 +288,7 @@ export async function clearPatternFromCache(pattern: string): Promise<void> {
       deleteRequest.onerror = () => reject(deleteRequest.error)
     })
   } catch (error) {
-    console.warn(`Error clearing pattern from cache: ${error}`)
+    logCacheError(`Error clearing pattern from cache`, error)
   }
 }
 
@@ -307,7 +337,7 @@ export async function getPreviewsFromCache(
         )
       )
     } catch (error) {
-      console.warn(`Error batch getting from cache: ${error}`)
+      logCacheError(`Error batch getting from cache`, error)
     }
   }
 
@@ -328,7 +358,8 @@ export async function cacheAllPreviews(
   const BATCH_SIZE = apiClient.isDirectMode ? 1 : 10
 
   try {
-    await initPreviewCacheDB()
+    // Memory-only when IndexedDB is unavailable
+    await initPreviewCacheDB().catch(() => null)
 
     // Fetch all patterns
     const patterns: { path: string }[] = await apiClient.get('/list_theta_rho_files_with_metadata')

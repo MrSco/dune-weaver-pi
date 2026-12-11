@@ -13,6 +13,13 @@ import {
   HEAP_WARN_FLOOR,
 } from '../statusPoller'
 import { DirectBoardTransport } from '../directTransport'
+import {
+  SLOT_PATTERN_STORAGE_KEY,
+  getSlotPattern,
+  resetSlotPatternCache,
+  setSlotPattern,
+  syncSlotPatternFromBridge,
+} from '../slotPattern'
 import type { SandStatusResponse, ScriptableBridge, ScriptableHttpRequest } from '../types'
 
 describe('thrRenderer', () => {
@@ -251,6 +258,9 @@ describe('DirectBoardTransport', () => {
         { path: 'star.thr', name: 'star', category: 'Local', size: 64 },
       ],
       readLocalPattern: async () => '0.0 0.0\n1.57 0.5\n3.14 1.0\n',
+      setSlotPattern: async (path) => {
+        calls.push(`SLOT ${path}`)
+      },
     }
     window.__SCRIPTABLE_BRIDGE__ = bridge
 
@@ -274,8 +284,39 @@ describe('DirectBoardTransport', () => {
       'GET http://dwmp.local/sand_stop',
       'GET http://dwmp.local/sand_status',
       'UPLOAD http://dwmp.local/files /current.thr',
+      'SLOT star.thr',
       'GET http://dwmp.local/command?plain=%24LocalFS%2FRun%3Dcurrent.thr',
     ])
+
+    // The board now reports only the slot; the UI names and previews the real pattern.
+    expect(getSlotPattern()).toBe('star.thr')
+    expect(localStorage.getItem(SLOT_PATTERN_STORAGE_KEY)).toBe('star.thr')
+    expect(mapSandStatusToStatusData({ state: 'Run', running: true, file: '/localfs/current.thr' }).current_file).toBe(
+      'star.thr'
+    )
+    const coords = await transport.request<{ coordinates: number[][] }>('/get_theta_rho_coordinates', {
+      method: 'POST',
+      body: { file_name: 'current.thr' },
+    })
+    expect(coords.coordinates).toHaveLength(3)
+  })
+
+  it('remembers the SD-less slot across relaunches and picks up Siri plays', async () => {
+    setSlotPattern('/custom/wave.thr')
+    resetSlotPatternCache() // simulate a relaunch: memory gone, localStorage kept
+    expect(getSlotPattern()).toBe('custom/wave.thr')
+    expect(mapSandStatusToStatusData({ state: 'Run', file: 'current.thr' }).current_file).toBe('custom/wave.thr')
+    // Non-slot files pass through untouched
+    expect(mapSandStatusToStatusData({ state: 'Run', file: '/sd/patterns/star.thr' }).current_file).toBe('star.thr')
+
+    window.__SCRIPTABLE_BRIDGE__ = {
+      boardUrl: 'http://dwmp.local',
+      httpRequest: async () => ({ status: 200, headers: {}, body: '' }),
+      getSlotPattern: async () => 'siri/heart.thr',
+    }
+    await syncSlotPatternFromBridge()
+    expect(getSlotPattern()).toBe('siri/heart.thr')
+    expect(localStorage.getItem(SLOT_PATTERN_STORAGE_KEY)).toBe('siri/heart.thr')
   })
 
   it('uses $Sand/Run and ETag revalidation when SD card is available', async () => {

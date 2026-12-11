@@ -22,7 +22,8 @@ interface LauncherExports {
   BRIDGE_WAIT_JS: string
   normalizeBoardUrl(input: string): string
   formatPatternLabel(p: string): string
-  buildWidgetViewModel(status: unknown, fallback?: string): {
+  resolveSlotFile(file: string | null | undefined, slot: string | null | undefined): string | null | undefined
+  buildWidgetViewModel(status: unknown, fallback?: string, slotPattern?: string | null): {
     title: string
     stateLabel: string
     patternLabel: string
@@ -151,6 +152,18 @@ describe('pure helpers', () => {
     })
     expect(L.buildWidgetViewModel({ state: 'Hold:0', progress: 0.5, elapsed: 600 }).etaLabel).toBe('')
     expect(L.buildWidgetViewModel(null, 'Table').stateLabel).toBe('Offline')
+  })
+
+  it('names SD-less slot plays after the pattern copied there', () => {
+    expect(L.resolveSlotFile('/localfs/current.thr', 'custom/wave.thr')).toBe('custom/wave.thr')
+    expect(L.resolveSlotFile('current.thr', null)).toBe('current.thr')
+    expect(L.resolveSlotFile('/sd/patterns/star.thr', 'custom/wave.thr')).toBe('/sd/patterns/star.thr')
+    const vm = L.buildWidgetViewModel(
+      { state: 'Run', running: true, file: '/localfs/current.thr', progress: 0.1 },
+      'Table',
+      'custom/wave_spiral.thr'
+    )
+    expect(vm.patternLabel).toBe(L.formatPatternLabel('custom/wave_spiral.thr'))
   })
 
   it('parses Shortcuts text and dictionary input', () => {

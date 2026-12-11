@@ -102,6 +102,9 @@ export interface ScriptableBridge {
   readLocalPattern?: (path: string) => Promise<string>
   writeLocalPattern?: (path: string, content: string) => Promise<void>
   deleteLocalPattern?: (path: string) => Promise<void>
+  /** Library pattern last copied into the SD-less LittleFS slot (null = unknown). */
+  getSlotPattern?: () => Promise<string | null>
+  setSlotPattern?: (path: string | null) => Promise<void>
 }
 
 declare global {

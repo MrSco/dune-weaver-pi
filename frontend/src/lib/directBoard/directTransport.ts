@@ -22,10 +22,10 @@ import {
   type SandStatusResponse,
   type ScriptableHttpResponse,
 } from './types'
+import { LITTLEFS_ACTIVE_SLOT, resolveSlotFile, setSlotPattern } from './slotPattern'
 
 const LOCAL_PLAYLISTS_KEY = 'duneweaver_direct_playlists'
 const LOCAL_PATTERNS_FALLBACK_KEY = 'duneweaver_direct_patterns'
-const LITTLEFS_ACTIVE_SLOT = 'current.thr'
 const STOP_IDLE_TIMEOUT_MS = 8000
 
 const PRE_EXECUTION_MAP: Record<string, string> = {
@@ -366,6 +366,8 @@ export class DirectBoardTransport {
     if (uploadRes.status < 200 || uploadRes.status >= 300) {
       throw new Error(`LittleFS upload failed (HTTP ${uploadRes.status}): ${uploadRes.body}`)
     }
+    // The slot now holds this pattern; status reports it only as "current.thr".
+    setSlotPattern(clean)
 
     const runRes = await this.sendCommand(`$LocalFS/Run=${LITTLEFS_ACTIVE_SLOT}`)
     if (runRes.status < 200 || runRes.status >= 300) {
@@ -539,7 +541,7 @@ export class DirectBoardTransport {
       const results: Record<string, PreviewData> = {}
       for (const name of fileNames) {
         try {
-          results[name] = await this.generatePreview(name)
+          results[name] = await this.generatePreview(resolveSlotFile(name))
         } catch (err) {
           results[name] = {
             image_data: '',
@@ -554,7 +556,7 @@ export class DirectBoardTransport {
 
     if (pathname === '/get_theta_rho_coordinates') {
       const fileName = String(body.file_name || params.get('file_name') || '')
-      const content = await this.readPatternContent(fileName)
+      const content = await this.readPatternContent(resolveSlotFile(fileName))
       const pts = parseThr(content)
       return { coordinates: pts.map((p) => [p.theta, p.rho]) } as T
     }

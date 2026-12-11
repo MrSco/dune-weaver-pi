@@ -13,6 +13,7 @@
 
 import type { StatusData } from '@/stores/useStatusStore'
 import type { SandStatusResponse } from './types'
+import { resolveSlotFile, syncSlotPatternFromBridge } from './slotPattern'
 
 export const POLL_ACTIVE_MS = 1000
 export const POLL_IDLE_MS = 8000
@@ -62,7 +63,8 @@ export function mapSandStatusToStatusData(raw: SandStatusResponse): StatusData {
       .replace(/^\/localfs\//, '')
   }
 
-  const currentFile = normalizeFilePath(raw.file)
+  // SD-less Mini: the board only knows "current.thr"; show the pattern we put there.
+  const currentFile = resolveSlotFile(normalizeFilePath(raw.file))
   const playlistActive = Boolean(raw.playlist?.active)
   const pauseRemaining =
     typeof raw.playlist?.pause_remaining === 'number' && raw.playlist.pause_remaining > 0
@@ -159,6 +161,8 @@ export class DirectStatusPoller {
   start(): void {
     if (this.running) return
     this.running = true
+    // A Siri play may have changed the SD-less slot while the UI was closed.
+    void syncSlotPatternFromBridge()
 
     if (typeof document !== 'undefined' && !this.visibilityHandler) {
       this.visibilityHandler = () => {

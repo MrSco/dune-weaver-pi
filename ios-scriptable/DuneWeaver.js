@@ -185,7 +185,17 @@ function formatDuration(seconds) {
   return `${secs}s`
 }
 
-function buildWidgetViewModel(status, fallbackName) {
+/**
+ * SD-less tables play everything from the LittleFS slot, so status only says
+ * "current.thr". Swap in the library pattern we last copied there, if known.
+ */
+function resolveSlotFile(file, slotPattern) {
+  if (!file || !slotPattern) return file
+  const clean = String(file).replace(/^\/+/, '').replace(/^localfs\//, '')
+  return clean === LITTLEFS_SLOT.slice(1) ? slotPattern : file
+}
+
+function buildWidgetViewModel(status, fallbackName, slotPattern) {
   if (!status) {
     return {
       title: fallbackName || 'Dune Weaver',
@@ -242,7 +252,8 @@ function buildWidgetViewModel(status, fallbackName) {
     etaLabel = dur ? `${dur} left` : ''
   }
 
-  const patternSource = status.file || (status.playlist && status.playlist.last) || ''
+  const patternSource =
+    resolveSlotFile(status.file, slotPattern) || (status.playlist && status.playlist.last) || ''
 
   return {
     title,
@@ -491,7 +502,8 @@ async function executeShortcutAction(rawInput, deps) {
     default: {
       const status = await fetchStatus()
       if (!status) return 'The sand table is currently unreachable.'
-      const vm = buildWidgetViewModel(status, 'Dune Weaver')
+      const slot = deps.loadConfig ? deps.loadConfig().slotPattern : null
+      const vm = buildWidgetViewModel(status, 'Dune Weaver', slot)
       const pctText = vm.progressPct !== null && vm.stateLabel !== 'Idle' ? ` (${vm.progressPct}%)` : ''
       const etaText = vm.etaLabel ? `, ${vm.etaLabel}` : ''
       if (vm.stateLabel === 'Idle') return `${vm.title} is idle.`
@@ -578,7 +590,9 @@ function buildWebViewBridgeShim(boardUrl, idleReleaseMs) {
     listLocalPatterns: function() { return invoke('listLocalPatterns', []); },
     readLocalPattern: function(path) { return invoke('readLocalPattern', [path]); },
     writeLocalPattern: function(path, content) { return invoke('writeLocalPattern', [path, content]); },
-    deleteLocalPattern: function(path) { return invoke('deleteLocalPattern', [path]); }
+    deleteLocalPattern: function(path) { return invoke('deleteLocalPattern', [path]); },
+    getSlotPattern: function() { return invoke('getSlotPattern', []); },
+    setSlotPattern: function(path) { return invoke('setSlotPattern', [path]); }
   };
 })();
 `
@@ -822,12 +836,24 @@ async function runInScriptable() {
     const up = await nativeUploadFile(`${boardUrl}/files`, LITTLEFS_SLOT, content)
     if (up.status === 409) throw new Error('The table is still running; try again in a moment.')
     if (up.status < 200 || up.status >= 300) throw new Error(`Upload failed (HTTP ${up.status})`)
+    setSlotPattern(relPath)
     const run = await nativeHttpRequest({
       url: `${boardUrl}/command?plain=${encodeURIComponent(`$LocalFS/Run=${LITTLEFS_SLOT.slice(1)}`)}`,
       method: 'GET',
       timeoutMs: 6000,
     })
     if (run.status < 200 || run.status >= 300) throw new Error(`Start failed (HTTP ${run.status})`)
+  }
+
+  /** Remember which library pattern sits in the LittleFS slot (for names/previews). */
+  function getSlotPattern() {
+    return loadConfig().slotPattern || null
+  }
+
+  function setSlotPattern(relPath) {
+    const next = loadConfig()
+    next.slotPattern = relPath ? String(relPath).replace(/^\/+/, '') : null
+    saveConfig(next)
   }
 
   async function probeStatus(boardUrl) {
@@ -1205,7 +1231,8 @@ async function runInScriptable() {
     const status = cfg.boardUrl ? await probeStatus(cfg.boardUrl) : null
     const vm = buildWidgetViewModel(
       status,
-      cfg.hostname || (cfg.boardUrl ? 'Dune Weaver' : 'Set up Dune Weaver')
+      cfg.hostname || (cfg.boardUrl ? 'Dune Weaver' : 'Set up Dune Weaver'),
+      cfg.slotPattern
     )
     Script.setWidget(buildWidget(vm, config.widgetFamily))
     Script.complete()
@@ -1326,6 +1353,11 @@ async function runInScriptable() {
         return true
       case 'deleteLocalPattern':
         await deleteLocalPattern(a[0])
+        return true
+      case 'getSlotPattern':
+        return getSlotPattern()
+      case 'setSlotPattern':
+        setSlotPattern(a[0])
         return true
       default:
         throw new Error(`Unknown bridge method: ${call.method}`)
@@ -1476,6 +1508,7 @@ const DUNE_WEAVER_EXPORTS = {
   formatPatternLabel,
   formatDuration,
   buildWidgetViewModel,
+  resolveSlotFile,
   parseShortcutAction,
   resolvePatternQuery,
   executeShortcutAction,
