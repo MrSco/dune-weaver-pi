@@ -1,0 +1,361 @@
+/**
+ * Tests for the iOS Scriptable launcher (dune-weaver-pi/ios-scriptable/DuneWeaver.js).
+ *
+ * The launcher is a plain script (Scriptable has no bundler), so it is loaded
+ * here the way both runtimes see it: evaluated with an injected `module`, and
+ * optionally with fake Scriptable globals.
+ */
+import { describe, it, expect, vi, afterEach } from 'vitest'
+import { readFileSync } from 'node:fs'
+import { resolve } from 'node:path'
+import type { ScriptableBridge } from '../types'
+
+// Vitest runs from dune-weaver-pi/frontend (import.meta.url isn't a file URL under jsdom).
+const LAUNCHER_PATH = resolve(process.cwd(), '../ios-scriptable/DuneWeaver.js')
+const LAUNCHER_SOURCE = readFileSync(LAUNCHER_PATH, 'utf8')
+
+type HttpReq = { url: string; method?: string; timeoutMs?: number }
+type HttpRes = { status: number; headers: Record<string, string>; body: string }
+
+interface LauncherExports {
+  LITTLEFS_SLOT: string
+  BRIDGE_WAIT_JS: string
+  normalizeBoardUrl(input: string): string
+  formatPatternLabel(p: string): string
+  buildWidgetViewModel(status: unknown, fallback?: string): {
+    title: string
+    stateLabel: string
+    patternLabel: string
+    progressPct: number | null
+    etaLabel: string
+  }
+  parseShortcutAction(input: unknown): Record<string, unknown>
+  resolvePatternQuery(q: string, entries: Array<{ path: string; name: string }>): { path: string } | null
+  executeShortcutAction(input: unknown, deps: Record<string, unknown>): Promise<string>
+  buildWebViewBridgeShim(boardUrl: string, idleReleaseMs?: number): string
+  injectBridgeShim(html: string, shim: string): string
+  buildBridgeResolveJs(id: number, result?: unknown, error?: unknown): string
+}
+
+function loadLauncher(globals: Record<string, unknown> = {}): { exports: LauncherExports } {
+  const mod = { exports: {} as LauncherExports }
+  const names = Object.keys(globals)
+  new Function('module', ...names, LAUNCHER_SOURCE)(mod, ...names.map((n) => globals[n]))
+  return mod
+}
+
+const L = loadLauncher().exports
+
+function mockBoard(routes: Record<string, (req: HttpReq) => Partial<HttpRes>> = {}) {
+  const urls: string[] = []
+  const httpRequest = vi.fn(async (req: HttpReq): Promise<HttpRes> => {
+    urls.push(req.url)
+    const path = req.url.replace('http://dw.local', '')
+    const key = Object.keys(routes).find((k) => path === k || path.startsWith(`${k}?`))
+    const res = key ? routes[key](req) : {}
+    return { status: res.status ?? 200, headers: res.headers ?? {}, body: res.body ?? 'ok' }
+  })
+  return { urls, httpRequest }
+}
+
+describe('launcher entry point', () => {
+  it('exports helpers under Node/Vitest', () => {
+    expect(typeof L.executeShortcutAction).toBe('function')
+    expect(L.LITTLEFS_SLOT).toBe('/current.thr')
+  })
+
+  it('runs the app (not the export branch) inside Scriptable, which defines its own `module`', async () => {
+    const Script = { complete: vi.fn(), setShortcutOutput: vi.fn(), setWidget: vi.fn() }
+    const FileManager = {
+      iCloud: vi.fn(() => {
+        throw new Error('sentinel: runInScriptable started')
+      }),
+    }
+    const consoleStub = { error: vi.fn(), log: vi.fn() }
+    const mod = loadLauncher({
+      Script,
+      FileManager,
+      config: { runsInApp: true },
+      args: {},
+      console: consoleStub,
+    })
+
+    await new Promise((r) => setTimeout(r, 0))
+    expect(FileManager.iCloud).toHaveBeenCalledTimes(1)
+    expect(consoleStub.error).toHaveBeenCalledWith(expect.stringContaining('sentinel'))
+    expect(Script.complete).toHaveBeenCalled()
+    expect(Object.keys(mod.exports)).toHaveLength(0)
+  })
+})
+
+describe('pure helpers', () => {
+  it('normalizes board URLs', () => {
+    expect(L.normalizeBoardUrl(' duneweaver.local/ ')).toBe('http://duneweaver.local')
+    expect(L.normalizeBoardUrl('http://192.168.1.50//')).toBe('http://192.168.1.50')
+    expect(L.normalizeBoardUrl('')).toBe('')
+  })
+
+  it('builds a widget view model from /sand_status', () => {
+    const vm = L.buildWidgetViewModel({
+      hostname: 'DWMP',
+      state: 'Run',
+      running: true,
+      file: '/localfs/current.thr',
+      progress: 0.5,
+      elapsed: 600,
+    })
+    expect(vm).toMatchObject({
+      title: 'DWMP',
+      stateLabel: 'Drawing',
+      patternLabel: 'current',
+      progressPct: 50,
+      etaLabel: '10m 0s left',
+    })
+    expect(L.buildWidgetViewModel({ state: 'Hold:0', progress: 0.5, elapsed: 600 }).etaLabel).toBe('')
+    expect(L.buildWidgetViewModel(null, 'Table').stateLabel).toBe('Offline')
+  })
+
+  it('parses Shortcuts text and dictionary input', () => {
+    expect(L.parseShortcutAction('')).toEqual({ action: 'status' })
+    expect(L.parseShortcutAction('Next')).toEqual({ action: 'skip' })
+    expect(L.parseShortcutAction('Lights Off')).toEqual({ action: 'lights_off' })
+    expect(L.parseShortcutAction('run: Spiral Galaxy')).toMatchObject({ action: 'run', pattern: 'Spiral Galaxy' })
+    expect(L.parseShortcutAction('playlist: Evening')).toEqual({ action: 'playlist', playlist: 'Evening' })
+    expect(L.parseShortcutAction('speed: 300')).toEqual({ action: 'speed', speed: 300 })
+    expect(L.parseShortcutAction({ action: 'run', pattern: 'a.thr', clear: 'adaptive' })).toMatchObject({
+      action: 'run',
+      pattern: 'a.thr',
+      clear: 'adaptive',
+    })
+    expect(L.parseShortcutAction('{"action":"led","effect":"fire"}')).toMatchObject({ action: 'led', effect: 'fire' })
+  })
+
+  it('resolves spoken pattern names against the iPhone library', () => {
+    const entries = [
+      { path: 'spirals/Spiral Galaxy.thr', name: 'Spiral Galaxy' },
+      { path: 'Star.thr', name: 'Star' },
+      { path: 'Starfish.thr', name: 'Starfish' },
+    ]
+    expect(L.resolvePatternQuery('spiral galaxy', entries)?.path).toBe('spirals/Spiral Galaxy.thr')
+    expect(L.resolvePatternQuery('Star.thr', entries)?.path).toBe('Star.thr')
+    expect(L.resolvePatternQuery('galaxy', entries)?.path).toBe('spirals/Spiral Galaxy.thr')
+    expect(L.resolvePatternQuery('sta', entries)).toBeNull() // ambiguous
+    expect(L.resolvePatternQuery('moon', entries)).toBeNull()
+  })
+})
+
+describe('executeShortcutAction', () => {
+  const base = { boardUrl: 'http://dw.local' }
+
+  it('maps simple actions to the firmware routes', async () => {
+    const { urls, httpRequest } = mockBoard()
+    for (const action of ['pause', 'resume', 'stop', 'home', 'next', 'center', 'perimeter']) {
+      await L.executeShortcutAction(action, { ...base, httpRequest })
+    }
+    expect(urls).toEqual([
+      'http://dw.local/sand_pause',
+      'http://dw.local/sand_resume',
+      'http://dw.local/sand_stop',
+      'http://dw.local/sand_home',
+      'http://dw.local/command?plain=%24Playlist%2FSkip',
+      'http://dw.local/sand_goto?rho=0',
+      'http://dw.local/sand_goto?rho=1',
+    ])
+  })
+
+  it('uses live routes for speed and lights, and remembers the effect across off/on', async () => {
+    const { urls, httpRequest } = mockBoard({
+      '/sand_status': () => ({ body: JSON.stringify({ state: 'Run', led: { effect: 'aurora', brightness: 90 } }) }),
+    })
+    let stored: Record<string, unknown> = {}
+    const deps = {
+      ...base,
+      httpRequest,
+      loadConfig: () => stored,
+      saveConfig: (c: Record<string, unknown>) => {
+        stored = c
+      },
+    }
+    await L.executeShortcutAction('speed: 320', deps)
+    await L.executeShortcutAction({ action: 'led', effect: 'fire', brightness: 300 }, deps)
+    await L.executeShortcutAction('lights off', deps)
+    const reply = await L.executeShortcutAction('lights on', deps)
+
+    expect(urls).toEqual([
+      'http://dw.local/sand_feed?mm=320',
+      'http://dw.local/sand_led?effect=fire&brightness=255',
+      'http://dw.local/sand_status',
+      'http://dw.local/sand_led?effect=off',
+      'http://dw.local/sand_led?effect=aurora',
+    ])
+    expect(stored.lastLedEffect).toBe('aurora')
+    expect(reply).toContain('aurora')
+  })
+
+  it('runs from the SD card with $Sand/Run when sd_ok', async () => {
+    const { urls, httpRequest } = mockBoard({
+      '/sand_status': () => ({ body: JSON.stringify({ state: 'Idle', sd_ok: true }) }),
+    })
+    const reply = await L.executeShortcutAction(
+      { action: 'run', pattern: 'custom/spiral', clear: 'adaptive' },
+      { ...base, httpRequest }
+    )
+    expect(urls[1]).toBe(
+      `http://dw.local/command?plain=${encodeURIComponent('$Sand/Run=/patterns/custom/spiral.thr clear=adaptive')}`
+    )
+    expect(reply).toBe('Started spiral.')
+  })
+
+  it('uploads from the iPhone library on SD-less tables', async () => {
+    const { httpRequest } = mockBoard({
+      '/sand_status': () => ({ body: JSON.stringify({ state: 'Idle' }) }),
+    })
+    const uploadAndRunLocalPattern = vi.fn(async () => {})
+    const reply = await L.executeShortcutAction('run: galaxy', {
+      ...base,
+      httpRequest,
+      listLocalPatterns: async () => [{ path: 'spirals/Spiral Galaxy.thr', name: 'Spiral Galaxy' }],
+      uploadAndRunLocalPattern,
+    })
+    expect(uploadAndRunLocalPattern).toHaveBeenCalledWith('spirals/Spiral Galaxy.thr')
+    expect(reply).toBe('Started Spiral Galaxy.')
+
+    const missing = await L.executeShortcutAction('run: moon', {
+      ...base,
+      httpRequest,
+      listLocalPatterns: async () => [],
+      uploadAndRunLocalPattern,
+    })
+    expect(missing).toContain("Couldn't find")
+  })
+
+  it('starts and lists playlists', async () => {
+    const { urls, httpRequest } = mockBoard({
+      '/sand_playlists': () => ({ body: JSON.stringify(['evening.txt', 'morning.txt']) }),
+    })
+    await L.executeShortcutAction('playlist: evening.txt', { ...base, httpRequest })
+    const list = await L.executeShortcutAction('playlists', { ...base, httpRequest })
+    expect(urls[0]).toBe('http://dw.local/command?plain=%24Playlist%2FRun%3Devening')
+    expect(list).toBe('evening\nmorning')
+  })
+
+  it('reports busy / unreachable states in plain language', async () => {
+    const busy = mockBoard({ '/sand_goto': () => ({ status: 409, body: 'busy: the table is running' }) })
+    await expect(L.executeShortcutAction('center', { ...base, httpRequest: busy.httpRequest })).rejects.toThrow(
+      /busy/
+    )
+
+    const down = mockBoard({ '/sand_status': () => ({ status: 503, body: '' }) })
+    expect(await L.executeShortcutAction('status', { ...base, httpRequest: down.httpRequest })).toBe(
+      'The sand table is currently unreachable.'
+    )
+  })
+
+  it('speaks a status summary', async () => {
+    const { httpRequest } = mockBoard({
+      '/sand_status': () => ({
+        body: JSON.stringify({ hostname: 'DWMP', state: 'Run', running: true, file: '/patterns/rose.thr', progress: 0.25, elapsed: 300 }),
+      }),
+    })
+    expect(await L.executeShortcutAction(undefined, { ...base, httpRequest })).toBe(
+      'DWMP is drawing: rose (25%), 15m 0s left.'
+    )
+  })
+})
+
+describe('WebView bridge shim', () => {
+  type BridgeWindow = Window & {
+    __DW_BRIDGE_WAIT__?: (done: (payload: string) => void) => void
+    __DW_BRIDGE_RESOLVE__?: unknown
+  }
+  const w = window as BridgeWindow
+
+  afterEach(() => {
+    delete window.__SCRIPTABLE_BRIDGE__
+    delete window.__DUNE_WEAVER_DIRECT_MODE__
+    delete w.__DW_BRIDGE_WAIT__
+    delete w.__DW_BRIDGE_RESOLVE__
+    vi.useRealTimers()
+  })
+
+  function install(idleMs?: number): ScriptableBridge {
+    new Function(L.buildWebViewBridgeShim('http://dw.local', idleMs))()
+    return window.__SCRIPTABLE_BRIDGE__ as ScriptableBridge
+  }
+
+  /** Simulate the Scriptable side: one long-poll, answer every call in order. */
+  async function serveOnce(handler: (call: { id: number; method: string; args: unknown[] }) => unknown) {
+    const raw = await new Promise<string>((resolve) => {
+      new Function('completion', L.BRIDGE_WAIT_JS)(resolve)
+    })
+    const calls = JSON.parse(raw) as Array<{ id: number; method: string; args: unknown[] }>
+    for (const call of calls) {
+      let js: string
+      try {
+        js = L.buildBridgeResolveJs(call.id, await handler(call))
+      } catch (err) {
+        js = L.buildBridgeResolveJs(call.id, undefined, err)
+      }
+      new Function(js)()
+    }
+    return calls
+  }
+
+  it('installs the bridge contract and enables direct mode', () => {
+    const bridge = install()
+    expect(bridge.boardUrl).toBe('http://dw.local')
+    expect(window.__DUNE_WEAVER_DIRECT_MODE__).toBe(true)
+    for (const fn of ['httpRequest', 'uploadFile', 'listLocalPatterns', 'readLocalPattern', 'writeLocalPattern', 'deleteLocalPattern'] as const) {
+      expect(typeof bridge[fn]).toBe('function')
+    }
+  })
+
+  it('round-trips calls queued before and after the long-poll starts', async () => {
+    const bridge = install()
+    const early = bridge.httpRequest({ url: 'http://dw.local/sand_status' })
+    const late = Promise.resolve().then(() => bridge.readLocalPattern!('a/b.thr'))
+
+    const handler = (call: { method: string; args: unknown[] }) =>
+      call.method === 'httpRequest'
+        ? { status: 200, headers: {}, body: '{"state":"Idle","note":"</script>   ok"}' }
+        : '0 0\n1 1\n'
+
+    const first = await serveOnce(handler)
+    expect(first.map((c) => c.method)).toEqual(['httpRequest'])
+    const second = await serveOnce(handler)
+    expect(second.map((c) => c.method)).toEqual(['readLocalPattern'])
+
+    await expect(early).resolves.toEqual({
+      status: 200,
+      headers: {},
+      body: '{"state":"Idle","note":"</script>   ok"}',
+    })
+    await expect(late).resolves.toBe('0 0\n1 1\n')
+  })
+
+  it('rejects the caller when Scriptable reports an error', async () => {
+    const bridge = install()
+    const p = bridge.readLocalPattern!('missing.thr')
+    await serveOnce(() => {
+      throw new Error('Pattern not found in iCloud: missing.thr')
+    })
+    await expect(p).rejects.toThrow('Pattern not found in iCloud: missing.thr')
+  })
+
+  it('releases an idle long-poll with an empty batch', async () => {
+    vi.useFakeTimers()
+    install(1000)
+    const done = vi.fn()
+    w.__DW_BRIDGE_WAIT__!(done)
+    expect(done).not.toHaveBeenCalled()
+    vi.advanceTimersByTime(1000)
+    expect(done).toHaveBeenCalledWith('[]')
+  })
+
+  it('injects the shim before the app bundle in <head>', () => {
+    const html = '<!doctype html><html lang="en"><head><meta charset="UTF-8" /><script type="module">app()</script></head><body></body></html>'
+    const out = L.injectBridgeShim(html, 'window.x = "</script>"')
+    expect(out.indexOf('window.x')).toBeLessThan(out.indexOf('app()'))
+    expect(out).toContain('window.x = "<\\/script>"')
+  })
+})

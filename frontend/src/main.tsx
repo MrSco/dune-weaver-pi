@@ -1,7 +1,8 @@
 import { StrictMode } from 'react'
 import { createRoot } from 'react-dom/client'
-import { BrowserRouter } from 'react-router-dom'
+import { BrowserRouter, HashRouter } from 'react-router-dom'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
+import { isDirectBoardMode } from '@/lib/directBoard'
 
 // Self-hosted fonts (no CDN — works offline / hotspot mode).
 // Body text stays the system face; these cover the display + telemetry roles.
@@ -24,12 +25,16 @@ const queryClient = new QueryClient({
   },
 })
 
+const useHashRouter =
+  isDirectBoardMode() || (typeof window !== 'undefined' && window.location.protocol === 'file:')
+const Router = useHashRouter ? HashRouter : BrowserRouter
+
 createRoot(document.getElementById('root')!).render(
   <StrictMode>
-    <BrowserRouter>
+    <Router>
       <QueryClientProvider client={queryClient}>
         <App />
       </QueryClientProvider>
-    </BrowserRouter>
+    </Router>
   </StrictMode>,
 )

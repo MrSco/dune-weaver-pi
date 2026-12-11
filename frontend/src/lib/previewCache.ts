@@ -324,7 +324,8 @@ export interface CacheAllProgress {
 export async function cacheAllPreviews(
   onProgress: (progress: CacheAllProgress) => void
 ): Promise<{ success: boolean; cached: number }> {
-  const BATCH_SIZE = 10
+  // In Direct-to-Board mode, serialize 1-by-1 so we never stack HTTP requests on the ESP32
+  const BATCH_SIZE = apiClient.isDirectMode ? 1 : 10
 
   try {
     await initPreviewCacheDB()
