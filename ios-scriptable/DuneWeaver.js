@@ -611,8 +611,29 @@ const BRIDGE_WAIT_JS =
 // Scriptable runtime (only runs inside the iOS Scriptable app)
 // =============================================================================
 
+/**
+ * True only when Shortcuts/Siri actually passed a parameter. Scriptable sets
+ * args.shortcutParameter to null (not undefined) when the script is simply run
+ * in the app, so a plain `!== undefined` check sent a normal launch down the
+ * silent Siri path.
+ */
+function hasShortcutInput(a) {
+  return Boolean(a) && a.shortcutParameter !== undefined && a.shortcutParameter !== null
+}
+
+/** iCloud Drive when Scriptable has it, otherwise the on-device Scriptable folder. */
+function pickFileManager() {
+  try {
+    const icloud = FileManager.iCloud()
+    icloud.documentsDirectory()
+    return icloud
+  } catch {
+    return FileManager.local()
+  }
+}
+
 async function runInScriptable() {
-  const fm = FileManager.iCloud()
+  const fm = pickFileManager()
   const rootDir = fm.joinPath(fm.documentsDirectory(), APP_DIR_NAME)
   const uiDir = fm.joinPath(rootDir, UI_DIR_NAME)
   const patternsDir = fm.joinPath(rootDir, PATTERNS_DIR_NAME)
@@ -897,8 +918,13 @@ async function runInScriptable() {
 
   /** The FileManager that owns this script's own file (for self-update). */
   function scriptFileManager() {
-    const icloud = FileManager.iCloud()
-    return module.filename.startsWith(icloud.documentsDirectory()) ? icloud : FileManager.local()
+    try {
+      const icloud = FileManager.iCloud()
+      if (module.filename.startsWith(icloud.documentsDirectory())) return icloud
+    } catch {
+      // iCloud Drive is off for Scriptable: the script lives on the device
+    }
+    return FileManager.local()
   }
 
   /**
@@ -1172,7 +1198,7 @@ async function runInScriptable() {
   }
 
   const queryParams = (args && args.queryParameters) || {}
-  const shortcutInput = args ? args.shortcutParameter : undefined
+  const shortcutInput = hasShortcutInput(args) ? args.shortcutParameter : undefined
 
   // --- 1. Widget -------------------------------------------------------------
   if (config.runsInWidget) {
@@ -1457,17 +1483,36 @@ const DUNE_WEAVER_EXPORTS = {
   injectBridgeShim,
   buildBridgeResolveJs,
   runInScriptable,
+  hasShortcutInput,
+}
+
+/** Show a startup failure where the person will actually see it. */
+async function reportStartupError(err) {
+  const msg = `${(err && err.message) || err}`
+  console.error(`Dune Weaver: ${msg}`)
+  try {
+    if (config.runsInWidget) {
+      const w = new ListWidget()
+      w.addText(`Dune Weaver: ${msg}`)
+      Script.setWidget(w)
+    } else if (config.runsWithSiri || hasShortcutInput(args)) {
+      Script.setShortcutOutput(`Dune Weaver: ${msg}`)
+    } else {
+      const a = new Alert()
+      a.title = "Dune Weaver couldn't start"
+      a.message = msg
+      a.addCancelAction('OK')
+      await a.presentAlert()
+    }
+  } catch {
+    // nothing more we can do
+  }
+  Script.complete()
 }
 
 if (typeof Script !== 'undefined' && typeof FileManager !== 'undefined') {
-  runInScriptable().catch((err) => {
-    const msg = `Dune Weaver: ${(err && err.message) || err}`
-    console.error(msg)
-    if (config.runsInWidget || config.runsWithSiri || (args && args.shortcutParameter !== undefined)) {
-      Script.setShortcutOutput(msg)
-    }
-    Script.complete()
-  })
+  // Top-level await: Scriptable keeps the script alive until this settles.
+  await runInScriptable().catch(reportStartupError)
 } else if (typeof module !== 'undefined' && module.exports) {
   module.exports = DUNE_WEAVER_EXPORTS
 }

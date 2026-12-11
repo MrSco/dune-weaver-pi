@@ -35,13 +35,20 @@ interface LauncherExports {
   buildWebViewBridgeShim(boardUrl: string, idleReleaseMs?: number): string
   injectBridgeShim(html: string, shim: string): string
   buildBridgeResolveJs(id: number, result?: unknown, error?: unknown): string
+  hasShortcutInput(a: unknown): boolean
 }
 
-function loadLauncher(globals: Record<string, unknown> = {}): { exports: LauncherExports } {
+// The script uses top-level await (Scriptable allows it), so evaluate it the way
+// Scriptable does: as the body of an async function.
+const AsyncFunction = Object.getPrototypeOf(async function () {}).constructor as new (
+  ...args: string[]
+) => (...args: unknown[]) => Promise<unknown>
+
+function loadLauncher(globals: Record<string, unknown> = {}): { exports: LauncherExports; done: Promise<unknown> } {
   const mod = { exports: {} as LauncherExports }
   const names = Object.keys(globals)
-  new Function('module', ...names, LAUNCHER_SOURCE)(mod, ...names.map((n) => globals[n]))
-  return mod
+  const done = new AsyncFunction('module', ...names, LAUNCHER_SOURCE)(mod, ...names.map((n) => globals[n]))
+  return { exports: mod.exports, done }
 }
 
 const L = loadLauncher().exports
@@ -64,27 +71,58 @@ describe('launcher entry point', () => {
     expect(L.LITTLEFS_SLOT).toBe('/current.thr')
   })
 
-  it('runs the app (not the export branch) inside Scriptable, which defines its own `module`', async () => {
-    const Script = { complete: vi.fn(), setShortcutOutput: vi.fn(), setWidget: vi.fn() }
-    const FileManager = {
-      iCloud: vi.fn(() => {
-        throw new Error('sentinel: runInScriptable started')
-      }),
+  function fakeScriptable(argsValue: Record<string, unknown>) {
+    const alerts: string[] = []
+    class Alert {
+      title = ''
+      message = ''
+      addAction() {}
+      addCancelAction() {}
+      addTextField() {}
+      async presentAlert() {
+        alerts.push(`${this.title}: ${this.message}`)
+        return -1
+      }
     }
-    const consoleStub = { error: vi.fn(), log: vi.fn() }
-    const mod = loadLauncher({
-      Script,
-      FileManager,
-      config: { runsInApp: true },
-      args: {},
-      console: consoleStub,
-    })
+    const globals = {
+      Script: { complete: vi.fn(), setShortcutOutput: vi.fn(), setWidget: vi.fn() },
+      FileManager: {
+        // iCloud Drive off for Scriptable -> falls back to the device folder
+        iCloud: vi.fn(() => {
+          throw new Error('iCloud is not available')
+        }),
+        local: vi.fn(() => {
+          throw new Error('sentinel: runInScriptable started')
+        }),
+      },
+      Alert,
+      config: { runsInApp: true, runsWithSiri: false, runsInWidget: false },
+      args: argsValue,
+      console: { error: vi.fn(), log: vi.fn() },
+    }
+    return { globals, alerts }
+  }
 
-    await new Promise((r) => setTimeout(r, 0))
-    expect(FileManager.iCloud).toHaveBeenCalledTimes(1)
-    expect(consoleStub.error).toHaveBeenCalledWith(expect.stringContaining('sentinel'))
-    expect(Script.complete).toHaveBeenCalled()
+  it('runs the app (not the export branch) inside Scriptable, which defines its own `module`', async () => {
+    const { globals, alerts } = fakeScriptable({ shortcutParameter: null })
+    const mod = loadLauncher(globals)
+    await mod.done
+
     expect(Object.keys(mod.exports)).toHaveLength(0)
+    expect(globals.FileManager.iCloud).toHaveBeenCalled()
+    expect(globals.FileManager.local).toHaveBeenCalled()
+    // A startup failure is shown on screen, not only logged
+    expect(alerts).toEqual(["Dune Weaver couldn't start: sentinel: runInScriptable started"])
+    expect(globals.Script.setShortcutOutput).not.toHaveBeenCalled()
+    expect(globals.Script.complete).toHaveBeenCalled()
+  })
+
+  it('treats a null shortcutParameter (plain run in the app) as no Shortcuts input', () => {
+    expect(L.hasShortcutInput({ shortcutParameter: null })).toBe(false)
+    expect(L.hasShortcutInput({})).toBe(false)
+    expect(L.hasShortcutInput(undefined)).toBe(false)
+    expect(L.hasShortcutInput({ shortcutParameter: 'pause' })).toBe(true)
+    expect(L.hasShortcutInput({ shortcutParameter: '' })).toBe(true)
   })
 })
 

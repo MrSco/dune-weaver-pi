@@ -36,9 +36,16 @@ interface Builder {
   }
 }
 
+// The script uses top-level await (Scriptable allows it), so evaluate it the way
+// Scriptable does: as the body of an async function.
+const AsyncFunction = Object.getPrototypeOf(async function () {}).constructor as new (
+  ...args: string[]
+) => (...args: unknown[]) => Promise<unknown>
+
+/** Outside Scriptable the script only sets module.exports, synchronously. */
 function loadLauncher(source = LAUNCHER_SOURCE): Launcher {
   const mod = { exports: {} as Launcher }
-  new Function('module', source)(mod)
+  void new AsyncFunction('module', source)(mod)
   return mod.exports
 }
 
