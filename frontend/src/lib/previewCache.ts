@@ -34,6 +34,9 @@ const MAX_MEMORY_CACHE_SIZE = 100
 // back to the memory cache quietly instead of logging an error per preview.
 let previewCacheDBOpening: Promise<IDBDatabase> | null = null
 let previewCacheDBUnavailable: Error | null = null
+// iOS web views can leave indexedDB.open() pending forever (no success, no
+// error). Pages wait on this before loading, so give up after a few seconds.
+const PREVIEW_CACHE_DB_OPEN_TIMEOUT_MS = 3000
 
 export async function initPreviewCacheDB(): Promise<IDBDatabase> {
   if (previewCacheDB) return previewCacheDB
@@ -50,19 +53,36 @@ export async function initPreviewCacheDB(): Promise<IDBDatabase> {
 
   previewCacheDBOpening = new Promise<IDBDatabase>((resolve, reject) => {
     let request: IDBOpenDBRequest
+    let settled = false
+    const fail = (reason: unknown) => {
+      if (settled) return
+      settled = true
+      clearTimeout(timer)
+      reject(markUnavailable(reason))
+    }
+    const timer = setTimeout(
+      () => fail(new Error('Preview cache database did not open in time')),
+      PREVIEW_CACHE_DB_OPEN_TIMEOUT_MS
+    )
     try {
       if (typeof indexedDB === 'undefined') throw new Error('IndexedDB is not available')
       request = indexedDB.open(PREVIEW_CACHE_DB_NAME, PREVIEW_CACHE_DB_VERSION)
     } catch (error) {
-      reject(markUnavailable(error))
+      fail(error)
       return
     }
 
-    request.onerror = () => {
-      reject(markUnavailable(request.error))
-    }
+    request.onerror = () => fail(request.error)
+    request.onblocked = () => fail(new Error('Preview cache database is blocked'))
 
     request.onsuccess = () => {
+      if (settled) {
+        // Opened after we gave up: keep going memory-only this session.
+        request.result.close()
+        return
+      }
+      settled = true
+      clearTimeout(timer)
       previewCacheDB = request.result
       previewCacheDBOpening = null
       console.debug('Preview cache database opened successfully')
