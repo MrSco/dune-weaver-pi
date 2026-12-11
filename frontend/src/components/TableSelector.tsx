@@ -304,13 +304,17 @@ export function TableSelector({ children }: TableSelectorProps) {
                       src={
                         table.customLogo
                           ? `${table.isCurrent ? '' : table.url}/static/custom/${table.customLogo}`
-                          : `${table.isCurrent ? '' : table.url}/static/android-chrome-192x192.png`
+                          : table.isCurrent
+                            ? apiClient.getDefaultLogoUrl()
+                            : `${table.url}/static/android-chrome-192x192.png`
                       }
                       alt={table.name}
                       className="w-8 h-8 rounded-full object-cover"
                       onError={(e) => {
                         // Fallback to default icon if image fails to load
-                        (e.target as HTMLImageElement).src = '/static/android-chrome-192x192.png'
+                        const img = e.target as HTMLImageElement
+                        const fallback = apiClient.getDefaultLogoUrl()
+                        if (img.src !== fallback) img.src = fallback
                       }}
                     />
                     {/* Online status dot */}
@@ -417,7 +421,7 @@ export function TableSelector({ children }: TableSelectorProps) {
                       >
                         <div className="relative flex-shrink-0">
                           <img
-                            src="/static/android-chrome-192x192.png"
+                            src={apiClient.getDefaultLogoUrl()}
                             alt={board.name}
                             className="w-8 h-8 rounded-full object-cover"
                           />

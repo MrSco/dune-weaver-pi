@@ -5,7 +5,18 @@
  * allowing easy switching between different backend instances.
  */
 
+import {
+  directTransport,
+  detectTransportMode,
+  getInitialDirectBoardUrl,
+  TRANSPORT_MODE_STORAGE_KEY,
+  DIRECT_BOARD_URL_STORAGE_KEY,
+  type TransportMode,
+} from './directBoard'
+
 type RequestMethod = 'GET' | 'POST' | 'PATCH' | 'DELETE' | 'PUT'
+
+const DEFAULT_LOGO_PATH = '/static/android-chrome-192x192.png'
 
 interface RequestOptions {
   method?: RequestMethod
@@ -16,7 +27,27 @@ interface RequestOptions {
 
 class ApiClient {
   private _baseUrl: string = ''
+  private _mode: TransportMode = detectTransportMode()
   private _listeners: Set<(url: string) => void> = new Set()
+
+  get mode(): TransportMode {
+    return this._mode
+  }
+
+  get isDirectMode(): boolean {
+    return this._mode === 'direct'
+  }
+
+  setMode(mode: TransportMode): void {
+    if (mode === this._mode) return
+    this._mode = mode
+    try {
+      localStorage.setItem(TRANSPORT_MODE_STORAGE_KEY, mode)
+    } catch {
+      // Ignore storage errors
+    }
+    this._listeners.forEach(listener => listener(this._baseUrl))
+  }
 
   /**
    * Get the current base URL.
@@ -36,6 +67,14 @@ class ApiClient {
     // Only notify if the URL actually changed
     if (newUrl === this._baseUrl) return
     this._baseUrl = newUrl
+    if (this._mode === 'direct') {
+      directTransport.setBoardUrl(newUrl)
+      try {
+        localStorage.setItem(DIRECT_BOARD_URL_STORAGE_KEY, newUrl)
+      } catch {
+        // Ignore storage errors
+      }
+    }
     // Notify listeners
     this._listeners.forEach(listener => listener(this._baseUrl))
   }
@@ -63,6 +102,14 @@ class ApiClient {
    * Make an HTTP request.
    */
   async request<T = unknown>(endpoint: string, options: RequestOptions = {}): Promise<T> {
+    if (this._mode === 'direct') {
+      return directTransport.request<T>(endpoint, {
+        method: options.method,
+        body: options.body,
+        signal: options.signal,
+      })
+    }
+
     const { method = 'GET', body, headers = {}, signal } = options
 
     const url = this.buildUrl(endpoint)
@@ -154,7 +201,18 @@ class ApiClient {
   getAssetUrl(path: string): string {
     // Ensure path starts with /
     const assetPath = path.startsWith('/') ? path : `/${path}`
+    if (assetPath === DEFAULT_LOGO_PATH) return this.getDefaultLogoUrl()
     return `${this._baseUrl}${assetPath}`
+  }
+
+  /**
+   * The stock Dune Weaver logo. The direct build embeds it (VITE_DIRECT_LOGO,
+   * set in vite.config.direct.ts) because an ESP32 board doesn't serve /static.
+   */
+  getDefaultLogoUrl(): string {
+    const embedded = import.meta.env.VITE_DIRECT_LOGO as string | undefined
+    if (this.isDirectMode && embedded) return embedded
+    return `${this.isDirectMode ? '' : this._baseUrl}${DEFAULT_LOGO_PATH}`
   }
 
   /**
@@ -166,6 +224,10 @@ class ApiClient {
     fieldName: string = 'file',
     additionalData?: Record<string, string>
   ): Promise<unknown> {
+    if (this._mode === 'direct') {
+      return directTransport.uploadFile(endpoint, file)
+    }
+
     const url = this.buildUrl(endpoint)
     const formData = new FormData()
     formData.append(fieldName, file)
@@ -203,6 +265,14 @@ export const apiClient = new ApiClient()
 // This runs synchronously at module load time, before React renders,
 // ensuring WebSocket connections use the correct URL from the start.
 function initializeBaseUrlFromStorage(): void {
+  if (apiClient.isDirectMode) {
+    const directUrl = getInitialDirectBoardUrl()
+    if (directUrl) {
+      apiClient.setBaseUrl(directUrl)
+    }
+    return
+  }
+
   try {
     const STORAGE_KEY = 'duneweaver_tables'
     const ACTIVE_TABLE_KEY = 'duneweaver_active_table'

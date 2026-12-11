@@ -1,5 +1,6 @@
 import { create } from 'zustand'
 import { apiClient } from '@/lib/apiClient'
+import { DirectStatusPoller, directTransport } from '@/lib/directBoard'
 
 export interface StatusData {
   current_file: string | null
@@ -74,6 +75,7 @@ export const useStatusStore = create<StatusStore>()(() => ({
 // --- Module-level WebSocket lifecycle (singleton, outside React) ---
 
 let ws: WebSocket | null = null
+let directPoller: DirectStatusPoller | null = null
 let reconnectTimeout: ReturnType<typeof setTimeout> | null = null
 let isStopped = false
 // Last catalog_version seen on the status stream. When it changes the board's
@@ -81,8 +83,50 @@ let isStopped = false
 // seen (also reset on table switch) so the first value never looks like a change.
 let lastCatalogVersion: number | null = null
 
+function startDirectPolling() {
+  if (isStopped) return
+  if (directPoller) {
+    directPoller.reset()
+    return
+  }
+
+  directPoller = new DirectStatusPoller(
+    (timeoutMs) => directTransport.fetchSandStatus(timeoutMs),
+    {
+      onConnected: () => {
+        useStatusStore.setState({ isBackendConnected: true, connectionAttempts: 0 })
+        window.dispatchEvent(new CustomEvent('backend-connected'))
+      },
+      onStatus: (status) => {
+        useStatusStore.setState({ status })
+      },
+      onDisconnected: (attempts) => {
+        useStatusStore.setState({
+          isBackendConnected: false,
+          connectionAttempts: attempts,
+        })
+      },
+    }
+  )
+
+  directTransport.setHooks({
+    onBeforeUpload: () => directPoller?.pause(),
+    onAfterUpload: () => directPoller?.resume(),
+    onActionTriggered: () => directPoller?.triggerImmediatePoll(),
+    isHeapLow: () => directPoller?.isHeapLow ?? false,
+    getLatestStatus: () => directPoller?.latestRawStatus ?? null,
+  })
+
+  directPoller.start()
+}
+
 function connectWebSocket() {
   if (isStopped) return
+
+  if (apiClient.isDirectMode) {
+    startDirectPolling()
+    return
+  }
 
   // Don't interrupt an existing connection that's still connecting
   if (ws) {
@@ -203,4 +247,8 @@ export function _stopStatusWebSocket() {
   if (reconnectTimeout) clearTimeout(reconnectTimeout)
   if (ws && ws.readyState === WebSocket.OPEN) ws.close()
   ws = null
+  if (directPoller) {
+    directPoller.stop()
+    directPoller = null
+  }
 }

@@ -36,6 +36,8 @@ static/custom/*
 frontend/coverage/
 frontend/playwright-report/
 frontend/test-results/
+frontend/dist-direct/
+dist-ios/
 
 # Runtime artifacts
 board_log.txt

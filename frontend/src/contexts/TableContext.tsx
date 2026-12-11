@@ -8,6 +8,7 @@
 
 import React, { createContext, useContext, useState, useEffect, useCallback, useRef } from 'react'
 import { apiClient } from '@/lib/apiClient'
+import { getInitialDirectBoardUrl } from '@/lib/directBoard/types'
 
 export interface Table {
   id: string
@@ -181,6 +182,24 @@ export function TableProvider({ children }: { children: React.ReactNode }) {
     setIsDiscovering(true)
 
     try {
+      // Direct-to-Board (ESP32, e.g. the iPhone app): there is no Pi backend to
+      // ask; the board is the one table. Don't send Pi /api requests to it.
+      if (apiClient.isDirectMode) {
+        const boardUrl = getInitialDirectBoardUrl() || window.location.origin
+        const directTable: Table = {
+          id: `direct:${boardUrl}`,
+          name: 'Dune Weaver',
+          url: boardUrl,
+          isOnline: true,
+          isCurrent: true,
+        }
+        setTables([directTable])
+        setActiveTableState(directTable)
+        restoredActiveIdRef.current = null
+        setLastDiscovery(new Date())
+        return
+      }
+
       // Fetch table info, settings, known tables, and mDNS-discovered tables in parallel
       const [infoResponse, settingsResponse, knownTablesResponse, discoveredResponse] = await Promise.all([
         fetch('/api/table-info'),

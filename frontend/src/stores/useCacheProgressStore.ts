@@ -24,6 +24,8 @@ export const useCacheProgressStore = create<CacheProgressStore>()((set, get) => 
   isConnected: false,
 
   connect: () => {
+    // Direct-to-Board: no Pi preview cache to watch, and the ESP32 has no /ws.
+    if (apiClient.isDirectMode) return
     // Already connected or connecting
     if (ws) {
       if (ws.readyState === WebSocket.CONNECTING || ws.readyState === WebSocket.OPEN) return

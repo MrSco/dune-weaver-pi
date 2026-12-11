@@ -1,0 +1,120 @@
+name: iPhone App Release
+
+# Builds the Scriptable iPhone app (ios-scriptable/) and publishes it.
+#
+#   git tag ios-v1.0.0 && git push mrsco ios-v1.0.0      (or run this workflow by hand)
+#
+# Publishes release ios-vX.Y.Z with DuneWeaver.scriptable, DuneWeaver.js,
+# dune-weaver-ui.html and dune-weaver-ios.json, then re-uploads the installer and
+# manifest to the fixed "ios-channel" release. That gives two stable links:
+#   install: https://github.com/<repo>/releases/download/ios-channel/DuneWeaver.scriptable
+#   updates: https://github.com/<repo>/releases/download/ios-channel/dune-weaver-ios.json
+# Both releases are created with --latest=false so the Pi's own update check
+# (latest release) is unaffected.
+
+on:
+  push:
+    tags: [ 'ios-v*' ]
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Version to release, e.g. 1.0.1 (creates tag ios-v<version> on this commit)'
+        required: true
+      notes:
+        description: 'What changed (shown in the in-app update prompt)'
+        required: false
+        default: ''
+
+permissions:
+  contents: write
+
+concurrency:
+  group: ios-release
+  cancel-in-progress: false
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ github.token }}
+      NOTES: ${{ github.event.inputs.notes }}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Resolve version
+        id: v
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            version="${{ github.event.inputs.version }}"
+          else
+            version="${GITHUB_REF_NAME#ios-v}"
+          fi
+          version="${version#v}"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "tag=ios-v$version" >> "$GITHUB_OUTPUT"
+
+      - name: Set up Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+
+      - name: Install frontend dependencies
+        working-directory: frontend
+        run: npm ci
+
+      - name: Test the iPhone app pieces
+        working-directory: frontend
+        run: npx vitest run src/lib/directBoard
+
+      - name: Build the single-file UI
+        working-directory: frontend
+        run: npm run build:direct
+
+      - name: Build release assets
+        run: |
+          node ios-scriptable/build-release.mjs \
+            --version "${{ steps.v.outputs.version }}" \
+            --tag "${{ steps.v.outputs.tag }}" \
+            --repo "$GITHUB_REPOSITORY" \
+            --out dist-ios \
+            --notes "$NOTES"
+
+      - name: Publish ios-v release
+        run: |
+          tag="${{ steps.v.outputs.tag }}"
+          body="Dune Weaver for iPhone ${{ steps.v.outputs.version }}.
+
+          Install: get Scriptable from the App Store, then open
+          https://github.com/$GITHUB_REPOSITORY/releases/download/ios-channel/DuneWeaver.scriptable
+          on the iPhone and choose Open in Scriptable. Installed copies offer this update on their own.
+
+          $NOTES"
+          if gh release view "$tag" >/dev/null 2>&1; then
+            gh release upload "$tag" dist-ios/* --clobber
+          else
+            gh release create "$tag" dist-ios/* \
+              --target "$GITHUB_SHA" \
+              --title "Dune Weaver for iPhone ${{ steps.v.outputs.version }}" \
+              --notes "$body" \
+              --latest=false
+          fi
+
+      - name: Point the ios-channel release at this version
+        run: |
+          if ! gh release view ios-channel >/dev/null 2>&1; then
+            gh release create ios-channel \
+              --target "$GITHUB_SHA" \
+              --prerelease \
+              --latest=false \
+              --title "Dune Weaver for iPhone (install & update channel)" \
+              --notes "Stable links for the iPhone app. Install: open DuneWeaver.scriptable on the iPhone. The app reads dune-weaver-ios.json to find updates. Don't delete this release."
+          fi
+          gh release upload ios-channel \
+            dist-ios/DuneWeaver.scriptable \
+            dist-ios/DuneWeaver.js \
+            dist-ios/dune-weaver-ios.json \
+            --clobber
