@@ -1,5 +1,12 @@
 # Changelog
 
+## 5.0.1-mini.7
+
+- Browse no longer spins forever when the browser's preview cache can't open
+  (it gives up after 3 seconds and keeps going without the cache).
+- Rebuilt web UI that includes the iPhone (Scriptable) work; the add-on itself
+  behaves as before.
+
 ## 5.0.1-mini.6
 
 - Fix HTTP 500 when playing on a freshly formatted table cache: create `/patterns`
